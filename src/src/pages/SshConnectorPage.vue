@@ -455,15 +455,35 @@
           </div>
         </label>
 
-        <label class="ssh-field">
+        <div class="ssh-field">
           <span>登录密码</span>
-          <input
-            v-model="editorDraft.password"
-            type="password"
-            autocomplete="current-password"
-            placeholder="可留空；与私钥二选一，同时填写时优先使用私钥"
-          />
-        </label>
+          <div class="ssh-inline-field">
+            <input
+              v-model="editorDraft.password"
+              :type="showEditorPassword ? 'text' : 'password'"
+              autocomplete="current-password"
+              placeholder="可留空；与私钥二选一，同时填写时优先使用私钥"
+            />
+            <div class="ssh-inline-field-actions">
+              <button
+                type="button"
+                class="ssh-btn mini"
+                :disabled="!editorDraft.password"
+                @click="toggleEditorPasswordVisibility"
+              >
+                {{ showEditorPassword ? '隐藏' : '显示' }}
+              </button>
+              <button
+                type="button"
+                class="ssh-btn mini"
+                :disabled="!editorDraft.password"
+                @click="copyEditorPassword"
+              >
+                复制
+              </button>
+            </div>
+          </div>
+        </div>
 
         <div class="ssh-form-grid auth-grid">
           <label class="ssh-field">
@@ -547,6 +567,7 @@ const cmdBookmarks = ref([])
 const showEditorDialog = ref(false)
 const editingConnectionId = ref('')
 const editorDraft = ref(createDraft())
+const showEditorPassword = ref(false)
 const showSaveCmdDialog = ref(false)
 const cmdBookmarkDraft = ref({
   id: '',
@@ -1859,6 +1880,7 @@ function resetSelection() {
 function handleCreateConnection() {
   editingConnectionId.value = ''
   editorDraft.value = createDraft()
+  showEditorPassword.value = false
   showEditorDialog.value = true
 }
 
@@ -1870,6 +1892,7 @@ function openConnectionEditor(connection) {
     ...connection,
     groupId: connectionGroupMap.value[connection.id] || ''
   })
+  showEditorPassword.value = false
   showEditorDialog.value = true
 }
 
@@ -1877,6 +1900,26 @@ function closeConnectionEditor() {
   resetOverlayCloseState()
   showEditorDialog.value = false
   editingConnectionId.value = ''
+  showEditorPassword.value = false
+}
+
+function toggleEditorPasswordVisibility() {
+  if (!editorDraft.value.password) return
+  showEditorPassword.value = !showEditorPassword.value
+}
+
+async function copyEditorPassword() {
+  const password = String(editorDraft.value.password || '')
+  if (!password) return
+
+  try {
+    const copied = await writeClipboardText(password)
+    if (copied) {
+      appStore.toast('密码已复制', 'success')
+    }
+  } catch (error) {
+    appStore.toast(error?.message || '复制密码失败', 'error')
+  }
 }
 
 function upsertConnection(connection) {
@@ -3281,6 +3324,12 @@ onBeforeUnmount(async () => {
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 8px;
   align-items: center;
+}
+
+.ssh-inline-field-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .ssh-editor-actions {
