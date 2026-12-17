@@ -67,7 +67,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   createCmdSession: (options) => ipcRenderer.invoke('create-cmd-session', options),
   resolveCmdSessionPath: (sessionId) => ipcRenderer.invoke('resolve-cmd-session-path', sessionId),
   writeSshSession: (sessionId, data) => ipcRenderer.invoke('write-ssh-session', sessionId, data),
-  uploadSshSessionFiles: (sessionId, localPaths) => ipcRenderer.invoke('upload-ssh-session-files', sessionId, localPaths),
+  uploadSshSessionFiles: (sessionId, localPaths, options) => ipcRenderer.invoke('upload-ssh-session-files', sessionId, localPaths, options),
+  selectAndUploadSshFiles: (sessionId, options) => ipcRenderer.invoke('select-and-upload-ssh-files', sessionId, options),
+  setSshSessionUploadDir: (sessionId, remoteDirectory) => ipcRenderer.invoke('set-ssh-session-upload-dir', sessionId, remoteDirectory),
+  getActiveSshSessions: (options) => ipcRenderer.invoke('get-active-ssh-sessions', options),
   listSshSessionFiles: (sessionId, remoteDirectory) => ipcRenderer.invoke('list-ssh-session-files', sessionId, remoteDirectory),
   downloadSshSessionFile: (sessionId, remotePath) => ipcRenderer.invoke('download-ssh-session-file', sessionId, remotePath),
   resizeSshSession: (sessionId, cols, rows) => ipcRenderer.invoke('resize-ssh-session', sessionId, cols, rows),
@@ -76,6 +79,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   readClipboardText: () => ipcRenderer.invoke('read-clipboard-text'),
   writeClipboardText: (text) => ipcRenderer.invoke('write-clipboard-text', text),
   onSshSessionEvent: (callback) => ipcRenderer.on('ssh-session-event', (event, payload) => callback(payload)),
+
+  // 本地 MCP 服务
+  getMcpStatus: () => ipcRenderer.invoke('mcp-get-status'),
+  startMcpServer: (options) => ipcRenderer.invoke('mcp-start', options),
+  stopMcpServer: () => ipcRenderer.invoke('mcp-stop'),
+  saveMcpSettings: (settings) => ipcRenderer.invoke('mcp-save-settings', settings),
+  onMcpStatusChanged: (callback) => ipcRenderer.on('mcp-status-changed', (event, status) => callback(status)),
+  onMcpUiEvent: (callback) => ipcRenderer.on('mcp-ui-event', (event, payload) => callback(payload)),
   
   // 密码管理
   setPassword: (password) => ipcRenderer.invoke('set-password', password),

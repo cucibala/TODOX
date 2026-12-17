@@ -7,12 +7,25 @@
       </div>
 
       <div class="ssh-header-actions">
+        <button
+          class="ssh-btn ssh-mcp-btn"
+          :data-running="mcpStatus.running ? 'true' : 'false'"
+          @click="openMcpDialog"
+        >
+          <span class="ssh-mcp-dot"></span>
+          <span>{{ mcpStatus.running ? `MCP :${mcpStatus.port}` : 'MCP 已停止' }}</span>
+        </button>
         <button class="ssh-btn" @click="toggleTheme">{{ themeMode === 'dark' ? '浅色' : '深色' }}</button>
         <button class="ssh-btn" @click="loadConnections">刷新</button>
         <button class="ssh-btn" @click="createCmdTab">新建 CMD</button>
         <button class="ssh-btn primary" @click="handleCreateConnection">新建连接</button>
       </div>
     </header>
+
+    <div v-if="appStore.mcpLiveActivity" class="ssh-mcp-activity-bar">
+      <span class="ssh-mcp-activity-tag">MCP 驱动中</span>
+      <span class="ssh-mcp-activity-text">{{ appStore.mcpLiveActivity.summary }}</span>
+    </div>
 
     <section class="ssh-layout">
       <aside class="ssh-sidebar">
@@ -202,54 +215,99 @@
       </aside>
 
       <main class="ssh-workspace">
-        <div class="ssh-tabs-bar">
-          <div
-            class="ssh-tabs"
-            @dragover.prevent="handleSessionTabsDragOver"
-            @drop.prevent="handleSessionTabsDrop"
-          >
-            <div v-if="sessionTabs.length === 0" class="ssh-tabs-empty">暂无终端会话</div>
-
-            <button
-              v-for="tab in sessionTabs"
-              :key="tab.sessionId"
-              class="ssh-tab"
-              :class="{ active: activeSessionId === tab.sessionId }"
-              :data-dragging="draggingSessionId === tab.sessionId ? 'true' : 'false'"
-              :data-drop-target="sessionDropTarget.sessionId === tab.sessionId ? sessionDropTarget.position : ''"
-              draggable="true"
-              @click="setActiveSession(tab.sessionId)"
-              @dragstart="handleSessionTabDragStart(tab.sessionId, $event)"
-              @dragover.prevent="handleSessionTabDragOver(tab.sessionId, $event)"
-              @drop.stop.prevent="handleSessionTabDrop(tab.sessionId)"
-              @dragend="handleSessionTabDragEnd"
+        <div class="ssh-workspace-top">
+          <div class="ssh-tabs-bar">
+            <div
+              class="ssh-tabs"
+              @dragover.prevent="handleSessionTabsDragOver"
+              @drop.prevent="handleSessionTabsDrop"
             >
-              <span
-                class="ssh-tab-indicator"
-                :data-connected="tab.status === 'connected' ? 'true' : 'false'"
-                :title="tab.statusLabel"
-              ></span>
-              <span class="ssh-tab-title">{{ tab.title }}</span>
-              <span class="ssh-tab-close" @click.stop="closeSessionTab(tab.sessionId)">×</span>
-            </button>
+              <div v-if="sessionTabs.length === 0" class="ssh-tabs-empty">暂无终端会话</div>
+
+              <button
+                v-for="tab in sessionTabs"
+                :key="tab.sessionId"
+                class="ssh-tab"
+                :class="{ active: activeSessionId === tab.sessionId }"
+                :data-dragging="draggingSessionId === tab.sessionId ? 'true' : 'false'"
+                :data-drop-target="sessionDropTarget.sessionId === tab.sessionId ? sessionDropTarget.position : ''"
+                draggable="true"
+                @click="setActiveSession(tab.sessionId)"
+                @dragstart="handleSessionTabDragStart(tab.sessionId, $event)"
+                @dragover.prevent="handleSessionTabDragOver(tab.sessionId, $event)"
+                @drop.stop.prevent="handleSessionTabDrop(tab.sessionId)"
+                @dragend="handleSessionTabDragEnd"
+              >
+                <span
+                  class="ssh-tab-indicator"
+                  :data-connected="tab.status === 'connected' ? 'true' : 'false'"
+                  :title="tab.statusLabel"
+                ></span>
+                <span class="ssh-tab-title">{{ tab.title }}</span>
+                <span class="ssh-tab-close" @click.stop="closeSessionTab(tab.sessionId)">×</span>
+              </button>
+            </div>
+
+            <div class="ssh-terminal-actions">
+              <button
+                v-if="activeSession?.type === 'cmd'"
+                class="ssh-btn mini"
+                @click="saveCurrentCmdSession"
+              >
+                保存 CMD
+              </button>
+              <template v-if="activeSession?.type === 'ssh'">
+                <button
+                  class="ssh-btn mini"
+                  :disabled="!canUploadToActiveSession"
+                  @click="handleSelectAndUploadFiles"
+                >
+                  上传文件
+                </button>
+                <button
+                  class="ssh-btn mini"
+                  :disabled="!canUploadToActiveSession"
+                  @click="openDownloadDialog"
+                >
+                  远程文件
+                </button>
+              </template>
+            </div>
           </div>
 
-          <div class="ssh-terminal-actions">
+          <div v-if="activeSession?.type === 'ssh'" class="ssh-upload-target-bar">
+            <span class="ssh-upload-target-label">上传目录</span>
+            <input
+              v-model="uploadDirDraft"
+              class="ssh-upload-dir-input"
+              type="text"
+              :placeholder="activeAutoUploadDir || '默认跟随终端当前目录 / 主目录'"
+              :disabled="!canUploadToActiveSession"
+              @keyup.enter="applyCustomUploadDirectory"
+              @blur="applyCustomUploadDirectory"
+            />
             <button
-              v-if="activeSession?.type === 'cmd'"
-              class="ssh-btn mini"
-              @click="saveCurrentCmdSession"
-            >
-              保存 CMD
-            </button>
-            <button
-              v-if="activeSession?.type === 'ssh'"
+              v-if="activeSession?.customUploadDir"
               class="ssh-btn mini"
               :disabled="!canUploadToActiveSession"
-              @click="openDownloadDialog"
+              @click="resetToFollowTerminalCwd"
             >
-              下载文件
+              跟随终端
             </button>
+            <span v-else class="ssh-upload-follow-badge">
+              跟随终端: {{ activeAutoUploadDir || '~' }}
+            </span>
+            <label
+              class="ssh-upload-overwrite-toggle"
+              title="勾选后上传遇到同名文件将直接覆盖，适合替换升级；取消勾选则自动重命名"
+            >
+              <input
+                v-model="uploadOverwrite"
+                type="checkbox"
+                @change="persistUploadOverwrite"
+              />
+              <span>覆盖同名</span>
+            </label>
           </div>
         </div>
 
@@ -284,7 +342,7 @@
               {{ canUploadToActiveSession ? '释放以上传文件' : '当前会话不支持拖动上传' }}
             </div>
             <div class="ssh-terminal-drop-text">
-              {{ canUploadToActiveSession ? '文件将上传到远程主目录，并显示实时进度' : '请先连接一个 SSH 会话' }}
+              {{ canUploadToActiveSession ? `文件将上传到 ${activeEffectiveUploadDir || '远程主目录'}（${uploadOverwrite ? '同名直接覆盖' : '同名自动重命名'}）` : '请先连接一个 SSH2 会话（点击连接右侧 SSH2 按钮）' }}
             </div>
           </div>
 
@@ -356,7 +414,7 @@
       <div class="ssh-dialog ssh-download-dialog">
         <div class="ssh-dialog-head">
           <div>
-            <div class="editor-title">下载服务器文件</div>
+            <div class="editor-title">服务器文件管理</div>
             <div class="editor-target">{{ activeSession?.target || '当前 SSH 会话' }}</div>
           </div>
           <button class="ssh-dialog-close" @click="closeDownloadDialog">×</button>
@@ -374,10 +432,12 @@
           <div class="ssh-download-toolbar-actions">
             <button class="ssh-btn mini" :disabled="!downloadDraft.parentPath || downloadDraft.loading" @click="navigateDownloadParent">上一级</button>
             <button class="ssh-btn mini" :disabled="downloadDraft.loading" @click="refreshDownloadDirectory()">刷新</button>
+            <button class="ssh-btn mini" :disabled="!downloadDraft.currentPath || downloadDraft.loading" @click="useDownloadDirAsUploadTarget">设为上传目录</button>
+            <button class="ssh-btn mini primary" :disabled="!downloadDraft.currentPath || downloadDraft.loading" @click="uploadFilesToCurrentBrowseDir">上传到此目录</button>
           </div>
         </div>
 
-        <div class="ssh-download-tip">单击文件立即下载，单击文件夹进入该目录。</div>
+        <div class="ssh-download-tip">单击文件立即下载到本地，单击文件夹进入该目录；也可将当前目录设为拖拽上传目标目录。</div>
 
         <div v-if="downloadDraft.loading" class="ssh-download-empty">正在加载服务器文件...</div>
         <div v-else-if="downloadDialogEntries.length === 0" class="ssh-download-empty">当前目录没有可显示的文件。</div>
@@ -528,13 +588,94 @@
         </div>
       </div>
     </div>
+
+    <div
+      v-if="showMcpDialog"
+      class="ssh-dialog-overlay"
+      @pointerdown.self="armOverlayClose('mcp')"
+      @pointerup.self="handleOverlayPointerUp('mcp', closeMcpDialog)"
+    >
+      <div class="ssh-dialog ssh-mcp-dialog">
+        <div class="ssh-dialog-head">
+          <div>
+            <div class="editor-title">TodoX 本地 MCP 服务（SSH 模块）</div>
+            <div class="editor-target">外部 LLM Agent 可通过本地 MCP 驱动 TodoX 新建连接、操作终端和定向上传替换文件</div>
+          </div>
+          <button class="ssh-dialog-close" @click="closeMcpDialog">×</button>
+        </div>
+
+        <div class="ssh-mcp-status-card">
+          <div class="ssh-mcp-status-row">
+            <div class="ssh-mcp-status-badge" :data-running="mcpStatus.running ? 'true' : 'false'">
+              <span class="ssh-mcp-dot"></span>
+              <span>{{ mcpStatus.running ? '运行中' : '已停止' }}</span>
+            </div>
+            <span class="ssh-mcp-meta">工具数: {{ mcpStatus.toolCount || 12 }} · 累计调用: {{ mcpStatus.totalCalls || 0 }}</span>
+          </div>
+
+          <div class="ssh-mcp-port-row">
+            <label class="ssh-field ssh-mcp-port-field">
+              <span>监听地址（仅限本机访问）</span>
+              <input :value="mcpStatus.host || '127.0.0.1'" type="text" readonly />
+            </label>
+            <label class="ssh-field ssh-mcp-port-field">
+              <span>端口</span>
+              <input v-model.number="mcpPortDraft" type="number" min="1024" max="65535" />
+            </label>
+            <div class="ssh-mcp-port-actions">
+              <button class="ssh-btn mini" :disabled="mcpSaving" @click="handleSaveMcpPort">保存端口</button>
+              <button
+                class="ssh-btn mini"
+                :class="{ primary: !mcpStatus.running }"
+                :disabled="mcpSaving"
+                @click="handleToggleMcpServer"
+              >
+                {{ mcpStatus.running ? '停止服务' : '启动服务' }}
+              </button>
+            </div>
+          </div>
+
+          <div v-if="mcpStatus.lastError" class="ssh-mcp-error">
+            启动异常：{{ mcpStatus.lastError }}
+          </div>
+          <div v-if="mcpStatus.lastActivity" class="ssh-mcp-last-call">
+            最近调用：{{ mcpStatus.lastActivity.summary }}（{{ mcpStatus.lastActivity.toolName }}）
+          </div>
+        </div>
+
+        <div class="ssh-mcp-config-block">
+          <div class="ssh-mcp-config-head">
+            <span>方式一：Streamable HTTP 配置（推荐，支持 Cursor / Claude Code / Antigravity 等）</span>
+            <div class="ssh-mcp-config-btns">
+              <button class="ssh-btn mini" @click="copyMcpUrl">复制 URL</button>
+              <button class="ssh-btn mini primary" @click="copyMcpHttpConfig">复制 JSON</button>
+            </div>
+          </div>
+          <pre class="ssh-mcp-code">{{ mcpHttpConfigJson }}</pre>
+        </div>
+
+        <div class="ssh-mcp-config-block">
+          <div class="ssh-mcp-config-head">
+            <span>方式二：Stdio 桥接配置（兼容仅支持 command/args 的客户端）</span>
+            <div class="ssh-mcp-config-btns">
+              <button class="ssh-btn mini primary" @click="copyMcpStdioConfig">复制 JSON</button>
+            </div>
+          </div>
+          <pre class="ssh-mcp-code">{{ mcpStdioConfigJson }}</pre>
+        </div>
+
+        <div class="ssh-editor-actions">
+          <button class="ssh-btn" @click="closeMcpDialog">关闭</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup>
 import '@xterm/xterm/css/xterm.css'
 
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import connectIcon from '../icon/connect.svg'
@@ -584,8 +725,28 @@ const downloadDraft = ref({
 const overlayCloseArmed = ref({
   saveCmd: false,
   download: false,
-  editor: false
+  editor: false,
+  mcp: false
 })
+
+const showMcpDialog = ref(false)
+const mcpSaving = ref(false)
+const mcpPortDraft = ref(18924)
+const mcpStatus = ref({
+  running: false,
+  enabled: true,
+  host: '127.0.0.1',
+  port: 18924,
+  httpUrl: 'http://127.0.0.1:18924/mcp',
+  sseUrl: 'http://127.0.0.1:18924/sse',
+  stdioScriptPath: '',
+  lastError: '',
+  lastActivity: null,
+  totalCalls: 0,
+  toolCount: 12
+})
+const uploadDirDraft = ref('')
+const uploadOverwrite = ref(localStorage.getItem('ssh-upload-overwrite') !== 'false')
 
 const sessionTabs = ref([])
 const activeSessionId = ref('')
@@ -606,6 +767,7 @@ const ignoredSessionIds = new Set()
 const uploadCleanupTimers = new Map()
 let resizeObserver = null
 let sshSessionEventBound = false
+let mcpStatusEventBound = false
 
 const filteredConnections = computed(() => {
   const query = String(searchQuery.value || '').trim().toLowerCase()
@@ -695,6 +857,38 @@ const activeSession = computed(() => {
 
 const canUploadToActiveSession = computed(() => {
   return activeSession.value?.type === 'ssh' && activeSession.value?.status === 'connected'
+})
+
+const activeAutoUploadDir = computed(() => {
+  return activeSession.value?.terminalCwd || activeSession.value?.homeDir || ''
+})
+
+const activeEffectiveUploadDir = computed(() => {
+  return activeSession.value?.customUploadDir || activeAutoUploadDir.value || ''
+})
+
+const mcpHttpConfigJson = computed(() => {
+  const url = mcpStatus.value.httpUrl || `http://${mcpStatus.value.host || '127.0.0.1'}:${mcpStatus.value.port || 18924}/mcp`
+  return JSON.stringify({
+    mcpServers: {
+      'todox-ssh': {
+        url
+      }
+    }
+  }, null, 2)
+})
+
+const mcpStdioConfigJson = computed(() => {
+  const scriptPath = mcpStatus.value.stdioScriptPath || 'mcp-stdio.js'
+  const port = String(mcpStatus.value.port || 18924)
+  return JSON.stringify({
+    mcpServers: {
+      'todox-ssh': {
+        command: 'node',
+        args: [scriptPath, '--port', port]
+      }
+    }
+  }, null, 2)
 })
 
 const deleteDropTitle = computed(() => {
@@ -1081,6 +1275,7 @@ function resetOverlayCloseState() {
   overlayCloseArmed.value.saveCmd = false
   overlayCloseArmed.value.download = false
   overlayCloseArmed.value.editor = false
+  overlayCloseArmed.value.mcp = false
 }
 
 function armOverlayClose(key) {
@@ -1174,13 +1369,89 @@ async function handleTerminalFileDrop(event) {
     return
   }
 
-  const result = await electronAPI.uploadSshSessionFiles(activeSessionId.value, localPaths)
+  const result = await electronAPI.uploadSshSessionFiles(activeSessionId.value, localPaths, {
+    targetDirectory: activeEffectiveUploadDir.value,
+    overwrite: uploadOverwrite.value
+  })
   if (!result?.success) {
     appStore.toast(result?.error || '开始上传失败', 'error')
     return
   }
 
-  appStore.toast(`已开始上传 ${result.acceptedCount || localPaths.length} 个文件`, 'success')
+  const targetHint = activeEffectiveUploadDir.value ? ` 到 ${activeEffectiveUploadDir.value}` : ''
+  appStore.toast(`已开始上传 ${result.acceptedCount || localPaths.length} 个文件${targetHint}`, 'success')
+}
+
+function persistUploadOverwrite() {
+  localStorage.setItem('ssh-upload-overwrite', uploadOverwrite.value ? 'true' : 'false')
+}
+
+async function applyCustomUploadDirectory() {
+  if (!activeSession.value || activeSession.value.type !== 'ssh') return
+  if (!electronAPI?.setSshSessionUploadDir) return
+
+  const trimmed = String(uploadDirDraft.value || '').trim()
+  const currentCustom = String(activeSession.value.customUploadDir || '').trim()
+  if (trimmed === currentCustom) return
+
+  const result = await electronAPI.setSshSessionUploadDir(activeSession.value.sessionId, trimmed)
+  if (!result?.success) {
+    appStore.toast(result?.error || '设置上传目录失败', 'error')
+    uploadDirDraft.value = currentCustom
+    return
+  }
+
+  activeSession.value.customUploadDir = result.remoteUploadDir || ''
+  uploadDirDraft.value = activeSession.value.customUploadDir
+  if (activeSession.value.customUploadDir) {
+    appStore.toast(`上传目标目录已设为 ${activeSession.value.customUploadDir}`, 'success')
+  }
+}
+
+async function resetToFollowTerminalCwd() {
+  uploadDirDraft.value = ''
+  await applyCustomUploadDirectory()
+  appStore.toast('已恢复自动跟随终端当前目录', 'info')
+}
+
+async function handleSelectAndUploadFiles(overrideDirectory = '') {
+  if (!canUploadToActiveSession.value) {
+    appStore.toast('请先连接一个 SSH2 会话再上传文件', 'warning')
+    return
+  }
+  if (!electronAPI?.selectAndUploadSshFiles) {
+    appStore.toast('当前环境不支持选择文件上传', 'warning')
+    return
+  }
+
+  const targetDirectory = typeof overrideDirectory === 'string' && overrideDirectory.trim()
+    ? overrideDirectory.trim()
+    : activeEffectiveUploadDir.value
+
+  const result = await electronAPI.selectAndUploadSshFiles(activeSessionId.value, {
+    targetDirectory,
+    overwrite: uploadOverwrite.value
+  })
+  if (result?.canceled) return
+  if (!result?.success) {
+    appStore.toast(result?.error || '开始上传失败', 'error')
+    return
+  }
+
+  appStore.toast(`已开始上传 ${result.acceptedCount || 1} 个文件${targetDirectory ? ` 到 ${targetDirectory}` : ''}`, 'success')
+}
+
+async function useDownloadDirAsUploadTarget() {
+  const dir = String(downloadDraft.value.currentPath || '').trim()
+  if (!dir) return
+  uploadDirDraft.value = dir
+  await applyCustomUploadDirectory()
+}
+
+async function uploadFilesToCurrentBrowseDir() {
+  const dir = String(downloadDraft.value.currentPath || '').trim()
+  if (!dir) return
+  await handleSelectAndUploadFiles(dir)
 }
 
 function getStatusLabel(status) {
@@ -1658,7 +1929,7 @@ function openDownloadDialog() {
     entries: []
   }
   showDownloadDialog.value = true
-  void refreshDownloadDirectory()
+  void refreshDownloadDirectory(activeEffectiveUploadDir.value || '')
 }
 
 function closeDownloadDialog() {
@@ -2269,6 +2540,19 @@ function applySessionEvent(payload) {
     return
   }
 
+  if (payload.type === 'cwd') {
+    if (payload.cwd) {
+      tab.terminalCwd = payload.cwd
+    }
+    if (payload.customUploadDir !== undefined) {
+      tab.customUploadDir = payload.customUploadDir
+    }
+    if (tab.sessionId === activeSessionId.value) {
+      uploadDirDraft.value = tab.customUploadDir || ''
+    }
+    return
+  }
+
   if (payload.type === 'upload' || payload.type === 'download') {
     const transferId = String(payload.uploadId || payload.downloadId || '')
     if (!transferId) return
@@ -2520,6 +2804,9 @@ async function connectEmbeddedSession(connection, options = {}) {
     type: 'ssh',
     status: 'connecting',
     statusLabel: getStatusLabel('connecting'),
+    homeDir: '',
+    terminalCwd: '',
+    customUploadDir: '',
     message: options.message || (isProxyConnection
       ? `正在通过 SOCKS5 代理连接 ${formatTarget(payload, true)}...`
       : `正在通过 SSH2 兼容模式连接 ${formatTarget(payload, true)}...`)
@@ -2695,6 +2982,7 @@ async function handleCopyCommand(connection) {
 }
 
 watch(activeSessionId, async () => {
+  uploadDirDraft.value = activeSession.value?.customUploadDir || ''
   await nextTick()
   await fitActiveTerminal()
   focusActiveTerminal()
@@ -2708,7 +2996,267 @@ watch(themeMode, () => {
   })
 })
 
-onMounted(() => {
+async function loadMcpStatus() {
+  if (!electronAPI?.getMcpStatus) return
+  try {
+    const result = await electronAPI.getMcpStatus()
+    if (result?.success) {
+      mcpStatus.value = {
+        ...mcpStatus.value,
+        ...result
+      }
+      mcpPortDraft.value = Number(result.configuredPort || result.port || 18924)
+    }
+  } catch (error) {
+    console.error('加载 MCP 状态失败:', error)
+  }
+}
+
+function bindMcpStatusEvent() {
+  if (mcpStatusEventBound || !electronAPI?.onMcpStatusChanged) return
+  mcpStatusEventBound = true
+  electronAPI.onMcpStatusChanged((status) => {
+    if (!status) return
+    mcpStatus.value = {
+      ...mcpStatus.value,
+      ...status
+    }
+  })
+}
+
+async function openMcpDialog() {
+  await loadMcpStatus()
+  showMcpDialog.value = true
+}
+
+function closeMcpDialog() {
+  resetOverlayCloseState()
+  showMcpDialog.value = false
+}
+
+async function handleToggleMcpServer() {
+  if (!electronAPI?.startMcpServer || !electronAPI?.stopMcpServer) {
+    appStore.toast('当前环境不支持管理 MCP 服务', 'warning')
+    return
+  }
+
+  mcpSaving.value = true
+  try {
+    if (mcpStatus.value.running) {
+      const result = await electronAPI.stopMcpServer()
+      if (!result?.success) {
+        appStore.toast(result?.error || '停止 MCP 服务失败', 'error')
+        return
+      }
+      mcpStatus.value = { ...mcpStatus.value, ...result }
+      appStore.toast('本地 MCP 服务已停止', 'info')
+    } else {
+      const port = Number.parseInt(mcpPortDraft.value, 10) || 18924
+      const result = await electronAPI.startMcpServer({ port })
+      if (!result?.success) {
+        mcpStatus.value = { ...mcpStatus.value, ...result }
+        appStore.toast(result?.error || '启动 MCP 服务失败', 'error')
+        return
+      }
+      mcpStatus.value = { ...mcpStatus.value, ...result }
+      appStore.toast(`本地 MCP 服务已启动 (${result.httpUrl})`, 'success')
+    }
+  } finally {
+    mcpSaving.value = false
+  }
+}
+
+async function handleSaveMcpPort() {
+  if (!electronAPI?.saveMcpSettings) return
+  const port = Number.parseInt(mcpPortDraft.value, 10)
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    appStore.toast('端口范围必须在 1024 - 65535 之间', 'warning')
+    return
+  }
+
+  mcpSaving.value = true
+  try {
+    const result = await electronAPI.saveMcpSettings({
+      port,
+      enabled: Boolean(mcpStatus.value.running || mcpStatus.value.enabled)
+    })
+    if (!result?.success) {
+      mcpStatus.value = { ...mcpStatus.value, ...result }
+      appStore.toast(result?.error || '保存 MCP 端口失败', 'error')
+      return
+    }
+    mcpStatus.value = { ...mcpStatus.value, ...result }
+    appStore.toast('MCP 端口设置已更新', 'success')
+  } finally {
+    mcpSaving.value = false
+  }
+}
+
+async function copyMcpUrl() {
+  const url = mcpStatus.value.httpUrl || `http://${mcpStatus.value.host || '127.0.0.1'}:${mcpStatus.value.port || 18924}/mcp`
+  try {
+    await writeClipboardText(url)
+    appStore.toast('已复制 MCP HTTP 地址', 'success')
+  } catch (error) {
+    appStore.toast('复制失败', 'error')
+  }
+}
+
+async function copyMcpHttpConfig() {
+  try {
+    await writeClipboardText(mcpHttpConfigJson.value)
+    appStore.toast('已复制 Streamable HTTP 配置 JSON', 'success')
+  } catch (error) {
+    appStore.toast('复制失败', 'error')
+  }
+}
+
+async function copyMcpStdioConfig() {
+  try {
+    await writeClipboardText(mcpStdioConfigJson.value)
+    appStore.toast('已复制 Stdio 桥接配置 JSON', 'success')
+  } catch (error) {
+    appStore.toast('复制失败', 'error')
+  }
+}
+
+function expandGroupForConnection(connectionId) {
+  const normalizedId = String(connectionId || '').trim()
+  if (!normalizedId) return
+  const groupId = connectionGroupMap.value[normalizedId] || '__ungrouped__'
+  if (collapsedGroups.value[groupId]) {
+    collapsedGroups.value = {
+      ...collapsedGroups.value,
+      [groupId]: false
+    }
+  }
+}
+
+async function syncActiveSessionsFromMain(options = {}) {
+  if (!electronAPI?.getActiveSshSessions) return
+  try {
+    const result = await electronAPI.getActiveSshSessions({ includeRecentOutput: true })
+    if (!result?.success || !Array.isArray(result.sessions)) return
+
+    const newlyAddedIds = []
+    for (const remote of result.sessions) {
+      if (!remote?.sessionId || ignoredSessionIds.has(remote.sessionId)) continue
+      const existingTab = getSessionTab(remote.sessionId)
+      if (existingTab) {
+        existingTab.status = remote.status || existingTab.status
+        existingTab.statusLabel = getStatusLabel(existingTab.status)
+        existingTab.message = remote.message || existingTab.message
+        existingTab.homeDir = remote.homeDir || existingTab.homeDir || ''
+        existingTab.terminalCwd = remote.terminalCwd || existingTab.terminalCwd || ''
+        existingTab.customUploadDir = remote.remoteUploadDir || existingTab.customUploadDir || ''
+        continue
+      }
+
+      const hadPendingEvents = pendingSessionEvents.has(remote.sessionId)
+      const tab = {
+        sessionId: remote.sessionId,
+        connectionId: remote.connectionId || '',
+        title: remote.title || remote.host || 'SSH',
+        target: remote.target || '',
+        type: 'ssh',
+        status: remote.status || 'connected',
+        statusLabel: getStatusLabel(remote.status || 'connected'),
+        message: remote.message || '',
+        homeDir: remote.homeDir || '',
+        terminalCwd: remote.terminalCwd || '',
+        customUploadDir: remote.remoteUploadDir || ''
+      }
+      sessionTabs.value.push(tab)
+      newlyAddedIds.push({
+        sessionId: tab.sessionId,
+        recentOutput: !hadPendingEvents ? (remote.recentOutput || '') : '',
+        message: tab.message
+      })
+    }
+
+    if (options.activateSessionId && getSessionTab(options.activateSessionId)) {
+      activeSessionId.value = options.activateSessionId
+    } else if (!activeSessionId.value && sessionTabs.value.length > 0) {
+      activeSessionId.value = sessionTabs.value[sessionTabs.value.length - 1].sessionId
+    }
+
+    if (newlyAddedIds.length > 0) {
+      await nextTick()
+      for (const added of newlyAddedIds) {
+        ensureTerminalController(added.sessionId)
+        const controller = terminalControllers.get(added.sessionId)
+        if (controller?.terminal) {
+          if (added.recentOutput) {
+            controller.terminal.write(added.recentOutput)
+          } else if (added.message) {
+            controller.terminal.writeln(`[TodoX] ${added.message}`)
+          }
+        }
+      }
+      await fitActiveTerminal()
+    }
+  } catch (error) {
+    console.error('同步活动 SSH 会话失败:', error)
+  }
+}
+
+async function handleMcpUiEvent(eventPayload) {
+  if (!eventPayload || eventPayload.page !== 'ssh') return
+
+  if (eventPayload.action === 'connections-changed') {
+    await Promise.all([loadGroupSettings(), loadConnections()])
+    if (eventPayload.selectedConnectionId) {
+      expandGroupForConnection(eventPayload.selectedConnectionId)
+      selectConnection(eventPayload.selectedConnectionId)
+    }
+    return
+  }
+
+  if (eventPayload.action === 'session-opened' || eventPayload.action === 'session-activated') {
+    if (eventPayload.selectedConnectionId) {
+      if (!connections.value.some(item => item.id === eventPayload.selectedConnectionId)) {
+        await Promise.all([loadGroupSettings(), loadConnections()])
+      }
+      expandGroupForConnection(eventPayload.selectedConnectionId)
+      selectConnection(eventPayload.selectedConnectionId)
+    }
+
+    await syncActiveSessionsFromMain({
+      activateSessionId: eventPayload.sessionId || ''
+    })
+
+    if (eventPayload.sessionId && getSessionTab(eventPayload.sessionId)) {
+      activeSessionId.value = eventPayload.sessionId
+    }
+
+    uploadDirDraft.value = activeSession.value?.customUploadDir || ''
+    await nextTick()
+    await fitActiveTerminal()
+    focusActiveTerminal()
+    return
+  }
+
+  if (eventPayload.action === 'session-closed' && eventPayload.sessionId) {
+    const tab = getSessionTab(eventPayload.sessionId)
+    if (tab) {
+      tab.status = 'closed'
+      tab.statusLabel = getStatusLabel('closed')
+      tab.message = '会话已由 MCP 断开'
+    }
+  }
+}
+
+watch(() => appStore.lastMcpUiEvent?.seq, (seq) => {
+  if (!seq) return
+  void handleMcpUiEvent(appStore.lastMcpUiEvent)
+})
+
+onActivated(async () => {
+  await nextTick()
+  await fitActiveTerminal()
+})
+
+onMounted(async () => {
   window.addEventListener('pointerup', resetOverlayCloseState)
   window.addEventListener('pointercancel', resetOverlayCloseState)
   window.addEventListener('blur', resetOverlayCloseState)
@@ -2723,8 +3271,16 @@ onMounted(() => {
   }
 
   bindSshSessionEvent()
-  loadGroupSettings()
-  loadConnections()
+  bindMcpStatusEvent()
+  await Promise.all([
+    loadGroupSettings(),
+    loadConnections(),
+    loadMcpStatus()
+  ])
+  await syncActiveSessionsFromMain()
+  if (appStore.lastMcpUiEvent?.seq) {
+    await handleMcpUiEvent(appStore.lastMcpUiEvent)
+  }
 })
 
 onBeforeUnmount(async () => {
@@ -3927,5 +4483,241 @@ onBeforeUnmount(async () => {
   .ssh-download-entry-time {
     display: none;
   }
+}
+
+.ssh-mcp-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.ssh-mcp-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #94a3b8;
+  flex-shrink: 0;
+}
+
+.ssh-mcp-btn[data-running='true'] .ssh-mcp-dot,
+.ssh-mcp-status-badge[data-running='true'] .ssh-mcp-dot {
+  background: #22c55e;
+}
+
+.ssh-mcp-activity-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--ssh-border);
+  background: var(--ssh-item-bg);
+  box-shadow: var(--ssh-shadow);
+}
+
+.ssh-mcp-activity-tag {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: #16a34a;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.ssh-mcp-activity-text {
+  font-size: 12px;
+  color: var(--ssh-text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ssh-workspace-top {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.ssh-workspace-top .ssh-tabs-bar {
+  margin-bottom: 0;
+}
+
+.ssh-terminal-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ssh-upload-target-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--ssh-border-soft);
+  background: var(--ssh-item-bg);
+}
+
+.ssh-upload-target-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ssh-text-muted);
+  white-space: nowrap;
+}
+
+.ssh-upload-dir-input {
+  flex: 1;
+  min-width: 180px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--ssh-input-border);
+  background: var(--ssh-input-bg);
+  color: var(--ssh-text-main);
+  font-size: 12px;
+  font-family: Consolas, "Courier New", monospace;
+  outline: none;
+}
+
+.ssh-upload-dir-input:focus {
+  border-color: var(--ssh-input-focus);
+}
+
+.ssh-upload-follow-badge {
+  max-width: 240px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ssh-border-soft);
+  background: var(--ssh-input-bg);
+  color: var(--ssh-text-muted);
+  font-size: 11px;
+  font-family: Consolas, "Courier New", monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ssh-upload-overwrite-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--ssh-text-main);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.ssh-mcp-dialog {
+  width: min(680px, 94vw);
+  max-height: 86vh;
+  overflow-y: auto;
+}
+
+.ssh-mcp-status-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--ssh-border-soft);
+  background: var(--ssh-item-bg);
+}
+
+.ssh-mcp-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ssh-mcp-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ssh-text-strong);
+}
+
+.ssh-mcp-meta {
+  font-size: 12px;
+  color: var(--ssh-text-muted);
+}
+
+.ssh-mcp-port-row {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.ssh-mcp-port-field {
+  flex: 1;
+  min-width: 140px;
+}
+
+.ssh-mcp-port-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 2px;
+}
+
+.ssh-mcp-error {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--ssh-danger);
+  color: var(--ssh-danger);
+  font-size: 12px;
+}
+
+.ssh-mcp-last-call {
+  font-size: 12px;
+  color: var(--ssh-accent);
+}
+
+.ssh-mcp-config-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--ssh-border-soft);
+  background: var(--ssh-item-bg);
+}
+
+.ssh-mcp-config-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ssh-text-strong);
+}
+
+.ssh-mcp-config-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ssh-mcp-code {
+  margin: 0;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--ssh-input-border);
+  background: var(--ssh-input-bg);
+  color: var(--ssh-text-main);
+  font-size: 12px;
+  font-family: Consolas, "Courier New", monospace;
+  overflow-x: auto;
+  white-space: pre;
 }
 </style>

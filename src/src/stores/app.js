@@ -54,6 +54,37 @@ export const useAppStore = defineStore('app', () => {
   // 侧边栏折叠状态
   const isSidebarCollapsed = ref(false)
 
+  // MCP 界面联动状态
+  const lastMcpUiEvent = ref(null)
+  const mcpLiveActivity = ref(null)
+  let mcpEventSeq = 0
+  let mcpActivityTimer = null
+
+  function recordMcpUiEvent(payload = {}) {
+    mcpEventSeq += 1
+    const eventRecord = {
+      ...payload,
+      seq: mcpEventSeq,
+      receivedAt: Date.now()
+    }
+    lastMcpUiEvent.value = eventRecord
+
+    if (payload.summary) {
+      mcpLiveActivity.value = {
+        summary: String(payload.summary),
+        toolName: String(payload.toolName || ''),
+        action: String(payload.action || ''),
+        timestamp: Date.now()
+      }
+      if (mcpActivityTimer) {
+        clearTimeout(mcpActivityTimer)
+      }
+      mcpActivityTimer = setTimeout(() => {
+        mcpLiveActivity.value = null
+      }, 6500)
+    }
+  }
+
   // 获取 electronAPI
   const electronAPI = window.electronAPI
 
@@ -96,6 +127,15 @@ export const useAppStore = defineStore('app', () => {
     // 监听快捷输入模式变化
     electronAPI.onQuickInputModeChanged?.((isQuick) => {
       setQuickInputMode(isQuick)
+    })
+
+    // 监听本地 MCP Agent 操作驱动界面变化
+    electronAPI.onMcpUiEvent?.((payload) => {
+      if (isQuickInputMode.value || !payload) return
+      recordMcpUiEvent(payload)
+      if (payload.page && currentPage.value !== payload.page) {
+        currentPage.value = payload.page
+      }
     })
   }
 
@@ -265,11 +305,14 @@ export const useAppStore = defineStore('app', () => {
     viewerImageSrc,
     aiSummaryContent,
     isSidebarCollapsed,
+    lastMcpUiEvent,
+    mcpLiveActivity,
 
     // 方法
     init,
     checkPasswordOnStartup,
     listenModeChanges,
+    recordMcpUiEvent,
     toast,
     advanceToast,
     confirm,

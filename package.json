@@ -39,6 +39,8 @@
       "main.js",
       "preload.js",
       "database.js",
+      "mcp-server.js",
+      "mcp-stdio.js",
       "dist-vue/**/*",
       "package.json",
       "assets/**/*"

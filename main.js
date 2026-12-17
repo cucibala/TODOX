@@ -8,6 +8,7 @@ const { Client: SshClient } = require('ssh2');
 const { SocksClient } = require('socks');
 const pty = require('node-pty');
 const TodoXDatabase = require('./database');
+const { createTodoXMcpServer, DEFAULT_MCP_HOST, DEFAULT_MCP_PORT } = require('./mcp-server');
 const isDev = process.argv.includes('--dev');
 // 统一使用更通用的终端类型，避免部分旧服务器 terminfo 不完整时
 // 出现 vi/vim 按键异常。
@@ -267,6 +268,793 @@ function broadcastSystemScreenLocked() {
 function broadcastSshSessionEvent(payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('ssh-session-event', payload);
+  }
+}
+
+let mcpServer = null;
+
+function getMcpServerSettings() {
+  const defaults = {
+    enabled: true,
+    host: DEFAULT_MCP_HOST,
+    port: DEFAULT_MCP_PORT
+  };
+  try {
+    if (!db) return defaults;
+    const raw = db.getSetting('mcp_server_settings');
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw);
+    const port = Number.parseInt(parsed?.port, 10);
+    return {
+      enabled: parsed?.enabled !== false,
+      host: String(parsed?.host || DEFAULT_MCP_HOST).trim() || DEFAULT_MCP_HOST,
+      port: Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : DEFAULT_MCP_PORT
+    };
+  } catch (error) {
+    return defaults;
+  }
+}
+
+function saveMcpServerSettings(nextSettings = {}) {
+  const current = getMcpServerSettings();
+  const port = Number.parseInt(nextSettings.port ?? current.port, 10);
+  const merged = {
+    enabled: nextSettings.enabled !== undefined ? Boolean(nextSettings.enabled) : current.enabled,
+    host: String(nextSettings.host || current.host || DEFAULT_MCP_HOST).trim() || DEFAULT_MCP_HOST,
+    port: Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : current.port
+  };
+  if (db) {
+    db.setSetting('mcp_server_settings', JSON.stringify(merged));
+  }
+  return merged;
+}
+
+function ensureAccessibleMcpStdioScript() {
+  const bundledPath = path.join(__dirname, 'mcp-stdio.js');
+  if (!app.isPackaged && !__dirname.includes('.asar')) {
+    return bundledPath;
+  }
+
+  try {
+    const targetPath = path.join(app.getPath('userData'), 'mcp-stdio.js');
+    const content = fs.readFileSync(bundledPath, 'utf8');
+    const existing = fs.existsSync(targetPath) ? fs.readFileSync(targetPath, 'utf8') : '';
+    if (existing !== content) {
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      fs.writeFileSync(targetPath, content, 'utf8');
+    }
+    return targetPath;
+  } catch (error) {
+    console.error('同步 mcp-stdio.js 失败:', error);
+    return bundledPath;
+  }
+}
+
+function broadcastMcpStatus(statusPayload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    const settings = getMcpServerSettings();
+    mainWindow.webContents.send('mcp-status-changed', {
+      enabled: settings.enabled,
+      ...(statusPayload || (mcpServer ? mcpServer.getStatus() : {}))
+    });
+  }
+}
+
+function notifyMcpUiAction(payload = {}) {
+  try {
+    hideQuickWindow();
+  } catch (e) {}
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) {
+      mainWindow.restore();
+    }
+    if (!mainWindow.isVisible()) {
+      if (typeof mainWindow.showInactive === 'function') {
+        mainWindow.showInactive();
+      } else {
+        mainWindow.show();
+      }
+    }
+    mainWindow.webContents.send('mcp-ui-event', {
+      timestamp: Date.now(),
+      page: 'ssh',
+      ...payload
+    });
+  }
+}
+
+function sanitizeSshConnectionForMcp(connection, groupName = '') {
+  if (!connection) return null;
+  return {
+    id: connection.id,
+    name: connection.name,
+    groupName: groupName || '',
+    host: connection.host,
+    port: connection.port,
+    username: connection.username,
+    hasPassword: Boolean(connection.password),
+    hasPrivateKey: Boolean(connection.privateKeyPath),
+    privateKeyPath: connection.privateKeyPath || '',
+    proxyType: connection.proxyType || 'none',
+    proxyHost: connection.proxyHost || '',
+    proxyPort: connection.proxyPort || 1080,
+    proxyUsername: connection.proxyUsername || '',
+    remoteCommand: connection.remoteCommand || '',
+    note: connection.note || '',
+    lastConnectedAt: connection.last_connected_at || connection.lastConnectedAt || '',
+    createdAt: connection.created_at || connection.createdAt || '',
+    updatedAt: connection.updated_at || connection.updatedAt || ''
+  };
+}
+
+function findSavedSshConnectionForMcp(criteria = {}) {
+  if (!db) {
+    throw new Error('数据库未初始化');
+  }
+
+  const allConnections = db.getSshConnections().map(normalizeSshConnectionForRenderer).filter(Boolean);
+  const connectionId = String(criteria.connectionId || criteria.id || '').trim();
+  if (connectionId) {
+    return allConnections.find(item => String(item.id) === connectionId) || null;
+  }
+
+  const query = String(criteria.query || '').trim().toLowerCase();
+  if (!query) {
+    return null;
+  }
+
+  const exactMatch = allConnections.find((item) => {
+    const name = String(item.name || '').trim().toLowerCase();
+    const host = String(item.host || '').trim().toLowerCase();
+    const userHost = item.username ? `${String(item.username).toLowerCase()}@${host}` : host;
+    const userHostPort = `${userHost}:${item.port || 22}`;
+    return String(item.id).toLowerCase() === query ||
+      name === query ||
+      host === query ||
+      userHost === query ||
+      userHostPort === query;
+  });
+  if (exactMatch) {
+    return exactMatch;
+  }
+
+  return allConnections.find((item) => {
+    const name = String(item.name || '').trim().toLowerCase();
+    const host = String(item.host || '').trim().toLowerCase();
+    const userHost = item.username ? `${String(item.username).toLowerCase()}@${host}` : host;
+    return name.includes(query) || host.includes(query) || userHost.includes(query);
+  }) || null;
+}
+
+function findOrCreateSshGroupByName(groupName) {
+  const trimmed = String(groupName || '').trim();
+  if (!trimmed) return null;
+
+  const groups = getSshGroups();
+  const existing = groups.find(item => item.name.toLowerCase() === trimmed.toLowerCase());
+  if (existing) {
+    return existing;
+  }
+
+  const created = {
+    id: `grp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    name: trimmed,
+    order: groups.length
+  };
+  saveSshGroups([...groups, created]);
+  return created;
+}
+
+async function mcpListSshConnections(args = {}) {
+  if (!db) {
+    throw new Error('数据库未初始化');
+  }
+
+  if (args.focusUi !== false) {
+    notifyMcpUiAction({
+      action: 'focus',
+      toolName: 'ssh_list_connections',
+      summary: 'MCP 正在查看 SSH 连接列表'
+    });
+  }
+
+  const groups = getSshGroups();
+  const groupNameById = {};
+  groups.forEach((group) => {
+    groupNameById[group.id] = group.name;
+  });
+  const groupMap = getSshConnectionGroupMap();
+  const query = String(args.query || '').trim().toLowerCase();
+  const filterGroup = String(args.groupName || '').trim().toLowerCase();
+
+  const connections = db.getSshConnections()
+    .map(normalizeSshConnectionForRenderer)
+    .filter(Boolean)
+    .map((conn) => sanitizeSshConnectionForMcp(conn, groupNameById[groupMap[conn.id]] || ''))
+    .filter((conn) => {
+      if (filterGroup && conn.groupName.toLowerCase() !== filterGroup) {
+        return false;
+      }
+      if (!query) return true;
+      return conn.name.toLowerCase().includes(query) ||
+        conn.host.toLowerCase().includes(query) ||
+        conn.username.toLowerCase().includes(query) ||
+        conn.groupName.toLowerCase().includes(query);
+    });
+
+  return {
+    total: connections.length,
+    groups: groups.map(g => ({ id: g.id, name: g.name })),
+    connections,
+    activeSessions: getActiveSshSessionsForRenderer()
+  };
+}
+
+async function mcpSaveSshConnection(args = {}) {
+  if (!db) {
+    throw new Error('数据库未初始化');
+  }
+
+  const targetId = String(args.id || '').trim();
+  const existing = targetId
+    ? normalizeSshConnectionForRenderer(db.getSshConnection(targetId))
+    : null;
+  const isUpdate = Boolean(existing);
+  const now = new Date().toISOString();
+
+  const mergedPayload = normalizeSshConnectionPayload({
+    ...(existing || {}),
+    ...args,
+    id: existing ? existing.id : (targetId || `ssh_conn_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`),
+    password: args.password !== undefined ? args.password : (existing?.password || '')
+  });
+
+  const connectionId = mergedPayload.id;
+  if (isUpdate) {
+    db.updateSshConnection(connectionId, normalizeSshConnectionForStorage({
+      ...mergedPayload,
+      updated_at: now
+    }));
+  } else {
+    db.addSshConnection(normalizeSshConnectionForStorage({
+      ...mergedPayload,
+      id: connectionId,
+      created_at: now,
+      updated_at: now
+    }));
+  }
+
+  let assignedGroupName = '';
+  if (args.groupName !== undefined) {
+    const groupMap = getSshConnectionGroupMap();
+    const trimmedGroup = String(args.groupName || '').trim();
+    if (trimmedGroup) {
+      const group = findOrCreateSshGroupByName(trimmedGroup);
+      if (group) {
+        groupMap[connectionId] = group.id;
+        assignedGroupName = group.name;
+      }
+    } else {
+      delete groupMap[connectionId];
+    }
+    saveSshConnectionGroupMap(groupMap);
+  } else {
+    const groupMap = getSshConnectionGroupMap();
+    const groupId = groupMap[connectionId];
+    if (groupId) {
+      const group = getSshGroups().find(g => g.id === groupId);
+      assignedGroupName = group ? group.name : '';
+    }
+  }
+
+  const savedRecord = normalizeSshConnectionForRenderer(db.getSshConnection(connectionId));
+  notifyMcpUiAction({
+    action: 'connections-changed',
+    toolName: 'ssh_save_connection',
+    selectedConnectionId: connectionId,
+    summary: `MCP 已${isUpdate ? '更新' : '新建'} SSH 连接：${mergedPayload.name}`
+  });
+
+  let sessionResult = null;
+  if (args.connectNow) {
+    sessionResult = await mcpConnectSshSession({
+      connectionId,
+      reuseExisting: true
+    });
+  }
+
+  return {
+    updated: isUpdate,
+    connection: sanitizeSshConnectionForMcp(savedRecord || mergedPayload, assignedGroupName),
+    session: sessionResult
+  };
+}
+
+async function mcpDeleteSshConnection(args = {}) {
+  if (!db) {
+    throw new Error('数据库未初始化');
+  }
+
+  const target = findSavedSshConnectionForMcp(args);
+  if (!target) {
+    throw new Error('未找到要删除的 SSH 连接，请提供有效的 connectionId 或 query');
+  }
+
+  for (const [sessionId, session] of sshSessions.entries()) {
+    if (session && !session.closed && session.connectionId === target.id) {
+      try { session.stream?.end('exit\n'); } catch (e) {}
+      try { session.client?.end(); } catch (e) {}
+      finalizeSshSession(sessionId, { reason: 'connection-deleted' });
+    }
+  }
+
+  db.deleteSshConnection(target.id);
+  const groupMap = getSshConnectionGroupMap();
+  if (groupMap[target.id]) {
+    delete groupMap[target.id];
+    saveSshConnectionGroupMap(groupMap);
+  }
+
+  notifyMcpUiAction({
+    action: 'connections-changed',
+    toolName: 'ssh_delete_connection',
+    deletedConnectionId: target.id,
+    summary: `MCP 已删除 SSH 连接：${target.name}`
+  });
+
+  return {
+    deleted: true,
+    id: target.id,
+    name: target.name,
+    host: target.host
+  };
+}
+
+async function mcpConnectSshSession(args = {}) {
+  let baseConnection = null;
+
+  if (args.connectionId || args.query) {
+    baseConnection = findSavedSshConnectionForMcp(args);
+    if (!baseConnection && !args.host) {
+      throw new Error(`未找到匹配的已保存 SSH 连接 (${args.connectionId || args.query})，可先调用 ssh_list_connections 查看或传入 host 直接连接`);
+    }
+  }
+
+  let connectionPayload = null;
+  if (baseConnection) {
+    connectionPayload = {
+      ...baseConnection,
+      host: args.host || baseConnection.host,
+      port: args.port || baseConnection.port || 22,
+      username: args.username || baseConnection.username,
+      password: args.password !== undefined ? args.password : baseConnection.password,
+      privateKeyPath: args.privateKeyPath || baseConnection.privateKeyPath,
+      name: args.name || baseConnection.name
+    };
+  } else if (args.host) {
+    connectionPayload = {
+      id: '',
+      name: String(args.name || args.host).trim(),
+      host: String(args.host).trim(),
+      port: Number.parseInt(args.port, 10) || 22,
+      username: String(args.username || os.userInfo().username).trim(),
+      password: args.password || '',
+      privateKeyPath: args.privateKeyPath || '',
+      proxyType: 'none'
+    };
+
+    if (args.save) {
+      const saveResult = await mcpSaveSshConnection({
+        ...connectionPayload,
+        connectNow: false
+      });
+      connectionPayload.id = saveResult.connection?.id || '';
+    }
+  } else {
+    throw new Error('请提供 connectionId、query（名称/主机匹配）或直接传入 host 建立连接');
+  }
+
+  const reuseExisting = args.reuseExisting !== false;
+  if (reuseExisting) {
+    for (const session of sshSessions.values()) {
+      if (!session || session.closed) continue;
+      if (session.status !== 'connected' && session.status !== 'connecting') continue;
+
+      const matchedById = connectionPayload.id && session.connectionId === connectionPayload.id;
+      const matchedByEndpoint = !connectionPayload.id &&
+        session.profile?.host === connectionPayload.host &&
+        Number(session.profile?.port || 22) === Number(connectionPayload.port || 22) &&
+        String(session.profile?.username || '') === String(connectionPayload.username || '');
+
+      if (matchedById || matchedByEndpoint) {
+        notifyMcpUiAction({
+          action: 'session-activated',
+          toolName: 'ssh_connect',
+          sessionId: session.id,
+          selectedConnectionId: session.connectionId || connectionPayload.id || '',
+          summary: `MCP 切换到 SSH 会话：${session.title}`
+        });
+
+        if (session.status === 'connecting' && session.readyPromise) {
+          await session.readyPromise;
+        }
+
+        return {
+          reused: true,
+          sessionId: session.id,
+          connectionId: session.connectionId || '',
+          title: session.title,
+          target: session.target,
+          homeDir: session.homeDir || '',
+          currentDir: session.remoteUploadDir || session.terminalCwd || session.homeDir || ''
+        };
+      }
+    }
+  }
+
+  const created = await createEmbeddedSshSession(connectionPayload, { waitForReady: false });
+  const liveSession = sshSessions.get(created.sessionId);
+
+  notifyMcpUiAction({
+    action: 'session-opened',
+    toolName: 'ssh_connect',
+    sessionId: created.sessionId,
+    selectedConnectionId: created.connectionId || '',
+    summary: `MCP 正在连接服务器：${created.title} (${created.target})`
+  });
+
+  if (liveSession?.readyPromise) {
+    await liveSession.readyPromise;
+  }
+
+  const readySession = sshSessions.get(created.sessionId);
+  return {
+    reused: false,
+    sessionId: created.sessionId,
+    connectionId: created.connectionId || '',
+    title: created.title,
+    target: created.target,
+    homeDir: readySession?.homeDir || '',
+    currentDir: readySession?.remoteUploadDir || readySession?.terminalCwd || readySession?.homeDir || ''
+  };
+}
+
+async function resolveMcpTargetSshSession(args = {}) {
+  const explicitSessionId = String(args.sessionId || '').trim();
+  if (explicitSessionId) {
+    const session = sshSessions.get(explicitSessionId);
+    if (!session || session.closed) {
+      throw new Error(`SSH 会话 ${explicitSessionId} 不存在或已断开，请调用 ssh_list_sessions 或 ssh_connect`);
+    }
+    if (session.status === 'connecting' && session.readyPromise) {
+      await session.readyPromise;
+    }
+    return session;
+  }
+
+  if (args.connectionId || args.query) {
+    const connected = await mcpConnectSshSession({
+      connectionId: args.connectionId,
+      query: args.query,
+      reuseExisting: true
+    });
+    const session = sshSessions.get(connected.sessionId);
+    if (!session || session.closed) {
+      throw new Error('建立 SSH 会话失败');
+    }
+    return session;
+  }
+
+  const activeList = Array.from(sshSessions.values()).filter(s => s && !s.closed && s.status === 'connected');
+  if (activeList.length === 1) {
+    return activeList[0];
+  }
+  if (activeList.length > 1) {
+    const summary = activeList.map(s => `${s.id} (${s.title}: ${s.target})`).join(', ');
+    throw new Error(`当前存在多个已连接的 SSH 会话，请明确传入 sessionId 或 query: ${summary}`);
+  }
+
+  throw new Error('当前没有已连接的 SSH 会话，请先调用 ssh_connect 或传入 query / connectionId');
+}
+
+async function mcpListSshSessions() {
+  notifyMcpUiAction({
+    action: 'focus',
+    toolName: 'ssh_list_sessions',
+    summary: 'MCP 正在查看已打开的 SSH 终端会话'
+  });
+  return {
+    sessions: getActiveSshSessionsForRenderer()
+  };
+}
+
+async function mcpDisconnectSshSession(args = {}) {
+  const sessionId = String(args.sessionId || '').trim();
+  if (!sessionId) {
+    throw new Error('请提供要断开的 sessionId');
+  }
+
+  const session = sshSessions.get(sessionId);
+  if (!session || session.closed) {
+    return { disconnected: true, sessionId, message: '会话已处于关闭状态' };
+  }
+
+  try { session.stream?.end('exit\n'); } catch (e) {}
+  try { session.client?.end(); } catch (e) {}
+  finalizeSshSession(sessionId, { reason: 'mcp-disconnect' });
+
+  notifyMcpUiAction({
+    action: 'session-closed',
+    toolName: 'ssh_disconnect',
+    sessionId,
+    summary: `MCP 已断开 SSH 会话：${session.title}`
+  });
+
+  return {
+    disconnected: true,
+    sessionId,
+    title: session.title,
+    target: session.target
+  };
+}
+
+async function mcpExecSshCommand(args = {}) {
+  const session = await resolveMcpTargetSshSession(args);
+  const command = String(args.command || '').trim();
+  if (!command) {
+    throw new Error('command 不能为空');
+  }
+
+  notifyMcpUiAction({
+    action: 'session-activated',
+    toolName: 'ssh_exec_command',
+    sessionId: session.id,
+    selectedConnectionId: session.connectionId || '',
+    summary: `MCP 执行命令：${command.slice(0, 60)}`
+  });
+
+  const execResult = await execSshSessionCommand(session.id, {
+    command,
+    cwd: args.cwd || '',
+    timeoutMs: args.timeoutMs,
+    echoToTerminal: true
+  });
+
+  return {
+    sessionId: session.id,
+    title: session.title,
+    target: session.target,
+    cwd: args.cwd || session.terminalCwd || session.homeDir || '',
+    command,
+    ...execResult
+  };
+}
+
+async function mcpTerminalInput(args = {}) {
+  const session = await resolveMcpTargetSshSession(args);
+  if (!session.stream) {
+    throw new Error('当前 SSH 会话的交互式终端流尚未就绪');
+  }
+
+  const rawInput = String(args.input ?? '');
+  if (!rawInput) {
+    throw new Error('input 不能为空');
+  }
+
+  const appendNewline = args.appendNewline !== false;
+  const waitMs = Math.min(Math.max(Number(args.waitMs) || 1000, 100), 15000);
+
+  notifyMcpUiAction({
+    action: 'session-activated',
+    toolName: 'ssh_terminal_input',
+    sessionId: session.id,
+    selectedConnectionId: session.connectionId || '',
+    summary: `MCP 向终端输入：${rawInput.trim().slice(0, 48)}`
+  });
+
+  let captured = '';
+  const onData = (chunk) => {
+    captured += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+  };
+
+  session.stream.on('data', onData);
+  try {
+    session.stream.write(appendNewline ? `${rawInput}\r` : rawInput);
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  } finally {
+    session.stream.removeListener('data', onData);
+  }
+
+  return {
+    sessionId: session.id,
+    title: session.title,
+    target: session.target,
+    terminalCwd: session.terminalCwd || session.homeDir || '',
+    output: stripAnsiCodes(captured)
+  };
+}
+
+async function mcpTerminalRead(args = {}) {
+  const session = await resolveMcpTargetSshSession(args);
+  const maxLines = Math.min(Math.max(Number.parseInt(args.maxLines, 10) || 80, 5), 500);
+
+  notifyMcpUiAction({
+    action: 'session-activated',
+    toolName: 'ssh_terminal_read',
+    sessionId: session.id,
+    selectedConnectionId: session.connectionId || '',
+    summary: `MCP 读取终端输出：${session.title}`
+  });
+
+  const cleanText = stripAnsiCodes(session.recentOutput || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const lines = cleanText.split('\n');
+  const tailLines = lines.slice(Math.max(0, lines.length - maxLines)).join('\n');
+
+  return {
+    sessionId: session.id,
+    title: session.title,
+    target: session.target,
+    terminalCwd: session.terminalCwd || session.homeDir || '',
+    lineCount: Math.min(lines.length, maxLines),
+    content: tailLines
+  };
+}
+
+async function mcpUploadSshFile(args = {}) {
+  const session = await resolveMcpTargetSshSession(args);
+  const localPath = String(args.localPath || '').trim();
+  if (!localPath) {
+    throw new Error('localPath 不能为空');
+  }
+
+  const remotePath = String(args.remotePath || '').trim();
+  const overwrite = args.overwrite !== false;
+  const backupExisting = Boolean(args.backupExisting);
+  const createDirs = args.createDirs !== false;
+
+  notifyMcpUiAction({
+    action: 'session-activated',
+    toolName: 'ssh_upload_file',
+    sessionId: session.id,
+    selectedConnectionId: session.connectionId || '',
+    summary: `MCP 上传文件：${path.basename(localPath)} -> ${remotePath || '当前目录'}`
+  });
+
+  const noticeLine = `\r\n\x1b[36m[MCP 上传文件] ${localPath} -> ${remotePath || session.remoteUploadDir || session.terminalCwd || session.homeDir || '~'}\x1b[0m\r\n`;
+  appendSshSessionOutput(session, noticeLine);
+  broadcastSshSessionEvent({
+    type: 'data',
+    sessionId: session.id,
+    connectionId: session.connectionId || '',
+    data: noticeLine
+  });
+
+  const uploadBatch = await queueSshSessionUploads(session.id, [localPath], {
+    remotePath,
+    overwrite,
+    backupExisting,
+    createDirs,
+    mode: args.mode,
+    waitForCompletion: true
+  });
+
+  const itemResult = uploadBatch?.results?.[0];
+  if (!itemResult || !itemResult.success) {
+    throw new Error(itemResult?.error || '文件上传失败');
+  }
+
+  return {
+    sessionId: session.id,
+    title: session.title,
+    target: session.target,
+    ...itemResult
+  };
+}
+
+async function mcpListSshFiles(args = {}) {
+  const session = await resolveMcpTargetSshSession(args);
+  const remotePath = String(args.remotePath || '').trim();
+
+  notifyMcpUiAction({
+    action: 'session-activated',
+    toolName: 'ssh_list_files',
+    sessionId: session.id,
+    selectedConnectionId: session.connectionId || '',
+    summary: `MCP 浏览远程目录：${remotePath || '当前目录'}`
+  });
+
+  const result = await listSshSessionFiles(session.id, remotePath);
+  return {
+    sessionId: session.id,
+    title: session.title,
+    target: session.target,
+    ...result
+  };
+}
+
+async function mcpDownloadSshFile(args = {}) {
+  const session = await resolveMcpTargetSshSession(args);
+  const remotePath = String(args.remotePath || '').trim();
+  const localPath = String(args.localPath || '').trim();
+  if (!remotePath || !localPath) {
+    throw new Error('remotePath 和 localPath 均不能为空');
+  }
+
+  notifyMcpUiAction({
+    action: 'session-activated',
+    toolName: 'ssh_download_file',
+    sessionId: session.id,
+    selectedConnectionId: session.connectionId || '',
+    summary: `MCP 下载文件：${remotePath}`
+  });
+
+  const resolved = await resolveSshDownloadRequest(session.id, remotePath);
+  const downloadResult = await queueSshSessionDownload(
+    session.id,
+    {
+      downloadId: generateSshDownloadId(),
+      remotePath: resolved.remotePath,
+      localPath,
+      fileName: resolved.fileName
+    },
+    { waitForCompletion: true }
+  );
+
+  if (!downloadResult || !downloadResult.success) {
+    throw new Error(downloadResult?.error || '下载文件失败');
+  }
+
+  return {
+    sessionId: session.id,
+    title: session.title,
+    target: session.target,
+    ...downloadResult
+  };
+}
+
+function getOrCreateMcpServerInstance() {
+  if (mcpServer) return mcpServer;
+
+  mcpServer = createTodoXMcpServer({
+    getAppVersion: () => app.getVersion(),
+    getStdioScriptPath: () => ensureAccessibleMcpStdioScript(),
+    onStatusChange: (status) => broadcastMcpStatus(status),
+    listConnections: mcpListSshConnections,
+    saveConnection: mcpSaveSshConnection,
+    deleteConnection: mcpDeleteSshConnection,
+    connectSession: mcpConnectSshSession,
+    listSessions: mcpListSshSessions,
+    disconnectSession: mcpDisconnectSshSession,
+    execCommand: mcpExecSshCommand,
+    terminalInput: mcpTerminalInput,
+    terminalRead: mcpTerminalRead,
+    uploadFile: mcpUploadSshFile,
+    listFiles: mcpListSshFiles,
+    downloadFile: mcpDownloadSshFile
+  });
+
+  return mcpServer;
+}
+
+async function initMcpServerOnStartup() {
+  try {
+    ensureAccessibleMcpStdioScript();
+    const settings = getMcpServerSettings();
+    const instance = getOrCreateMcpServerInstance();
+    if (settings.enabled) {
+      const result = await instance.start({
+        host: settings.host,
+        port: settings.port
+      });
+      if (result.success) {
+        console.log(`TodoX 本地 MCP 服务已启动: ${result.httpUrl}`);
+      } else {
+        console.warn(`TodoX 本地 MCP 服务启动失败: ${result.error}`);
+      }
+    }
+  } catch (error) {
+    console.error('初始化 TodoX MCP 服务失败:', error);
   }
 }
 
@@ -609,6 +1397,89 @@ function sftpStat(sftp, remotePath) {
   });
 }
 
+function sftpMkdir(sftp, remotePath) {
+  return new Promise((resolve, reject) => {
+    sftp.mkdir(remotePath, (error) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve();
+    });
+  });
+}
+
+function sftpRename(sftp, sourcePath, targetPath) {
+  return new Promise((resolve, reject) => {
+    sftp.rename(sourcePath, targetPath, (error) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve();
+    });
+  });
+}
+
+function sftpUnlink(sftp, remotePath) {
+  return new Promise((resolve, reject) => {
+    sftp.unlink(remotePath, (error) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve();
+    });
+  });
+}
+
+function sftpChmod(sftp, remotePath, mode) {
+  return new Promise((resolve, reject) => {
+    if (typeof sftp.chmod !== 'function') {
+      resolve();
+      return;
+    }
+    sftp.chmod(remotePath, mode, (error) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve();
+    });
+  });
+}
+
+async function sftpMkdirRecursive(sftp, directoryPath) {
+  const normalized = path.posix.normalize(String(directoryPath || '').trim());
+  if (!normalized || normalized === '.' || normalized === '/') {
+    return;
+  }
+
+  const isAbsolute = normalized.startsWith('/');
+  const segments = normalized.split('/').filter(Boolean);
+  let current = isAbsolute ? '' : '.';
+
+  for (const segment of segments) {
+    current = isAbsolute
+      ? `${current}/${segment}`
+      : (current === '.' ? segment : `${current}/${segment}`);
+
+    const existing = await sftpStat(sftp, current);
+    if (!existing) {
+      try {
+        await sftpMkdir(sftp, current);
+      } catch (error) {
+        const retryStat = await sftpStat(sftp, current);
+        if (!retryStat || !isSftpDirectory(retryStat)) {
+          throw error;
+        }
+      }
+    } else if (!isSftpDirectory(existing)) {
+      throw new Error(`远程路径不是目录: ${current}`);
+    }
+  }
+}
+
 function closeSftpChannel(sftp) {
   try {
     sftp?.end?.();
@@ -617,27 +1488,49 @@ function closeSftpChannel(sftp) {
   }
 }
 
-async function resolveSshUploadDirectory(session, sftp) {
-  if (session.remoteUploadDir) {
-    return session.remoteUploadDir;
+async function resolveSshHomeDirectory(session, sftp) {
+  if (session.homeDir) {
+    return session.homeDir;
   }
 
   try {
-    session.remoteUploadDir = await sftpRealPath(sftp, '.');
+    session.homeDir = await sftpRealPath(sftp, '.');
   } catch (error) {
-    session.remoteUploadDir = '.';
+    session.homeDir = '.';
   }
 
-  return session.remoteUploadDir || '.';
+  return session.homeDir || '.';
 }
 
-async function normalizeRemoteSftpPath(session, sftp, inputPath) {
+async function resolveSshUploadDirectory(session, sftp, preferredDirectory = '') {
+  const homeDirectory = await resolveSshHomeDirectory(session, sftp);
+  const candidate = String(
+    preferredDirectory ||
+    session.remoteUploadDir ||
+    session.terminalCwd ||
+    homeDirectory ||
+    '.'
+  ).trim();
+
+  if (!candidate || candidate === '~') {
+    return homeDirectory;
+  }
+  if (candidate.startsWith('~/')) {
+    return path.posix.join(homeDirectory, candidate.slice(2));
+  }
+  if (!candidate.startsWith('/')) {
+    return path.posix.join(homeDirectory, candidate);
+  }
+  return path.posix.normalize(candidate);
+}
+
+async function normalizeRemoteSftpPath(session, sftp, inputPath, baseDirectory = '') {
   const normalizedInput = String(inputPath || '').trim();
   if (!normalizedInput) {
     throw new Error('远程文件路径不能为空');
   }
 
-  const homeDirectory = await resolveSshUploadDirectory(session, sftp);
+  const homeDirectory = await resolveSshHomeDirectory(session, sftp);
   if (normalizedInput === '~') {
     return homeDirectory;
   }
@@ -645,9 +1538,12 @@ async function normalizeRemoteSftpPath(session, sftp, inputPath) {
     return path.posix.join(homeDirectory, normalizedInput.slice(2));
   }
   if (!normalizedInput.startsWith('/')) {
-    return path.posix.join(homeDirectory, normalizedInput);
+    const anchorDir = baseDirectory
+      ? await resolveSshUploadDirectory(session, sftp, baseDirectory)
+      : await resolveSshUploadDirectory(session, sftp);
+    return path.posix.join(anchorDir, normalizedInput);
   }
-  return normalizedInput;
+  return path.posix.normalize(normalizedInput);
 }
 
 async function resolveRemoteDirectoryPath(session, sftp, inputPath = '') {
@@ -722,65 +1618,159 @@ function broadcastSshDownloadEvent(sessionId, payload) {
   });
 }
 
+function formatBackupTimestamp(date = new Date()) {
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+}
+
+function parseRemoteFileMode(modeInput) {
+  if (modeInput === undefined || modeInput === null || modeInput === '') {
+    return null;
+  }
+  if (typeof modeInput === 'number' && Number.isInteger(modeInput) && modeInput > 0) {
+    return modeInput;
+  }
+  const text = String(modeInput).trim();
+  if (/^[0-7]{3,4}$/.test(text)) {
+    return Number.parseInt(text, 8);
+  }
+  return null;
+}
+
+async function resolveUploadTargetRemotePath(session, sftp, uploadItem, fileName) {
+  const explicitRemotePath = String(uploadItem.remotePath || '').trim();
+  const explicitTargetDir = String(uploadItem.targetDirectory || '').trim();
+  const createDirs = uploadItem.createDirs !== false;
+  const overwrite = Boolean(uploadItem.overwrite);
+  const backupExisting = Boolean(uploadItem.backupExisting);
+
+  let targetFilePath = '';
+  let targetDir = '';
+  let targetBaseName = fileName;
+
+  if (explicitRemotePath) {
+    const treatsAsDirHint = explicitRemotePath.endsWith('/') || explicitRemotePath === '~' || explicitRemotePath === '.';
+    const normalizedPath = await normalizeRemoteSftpPath(session, sftp, explicitRemotePath);
+    const stat = await sftpStat(sftp, normalizedPath);
+    if (treatsAsDirHint || (stat && isSftpDirectory(stat))) {
+      targetDir = normalizedPath;
+      targetBaseName = fileName;
+    } else {
+      targetDir = path.posix.dirname(normalizedPath);
+      targetBaseName = path.posix.basename(normalizedPath) || fileName;
+    }
+  } else {
+    targetDir = await resolveSshUploadDirectory(session, sftp, explicitTargetDir);
+    targetBaseName = fileName;
+  }
+
+  if (createDirs && targetDir) {
+    await sftpMkdirRecursive(sftp, targetDir);
+  }
+
+  const directCandidate = path.posix.join(targetDir || '.', targetBaseName);
+  const existingStat = await sftpStat(sftp, directCandidate);
+  let backupPath = '';
+
+  if (existingStat) {
+    if (isSftpDirectory(existingStat)) {
+      throw new Error(`目标路径是一个目录，无法作为文件写入: ${directCandidate}`);
+    }
+
+    if (backupExisting) {
+      backupPath = `${directCandidate}.bak-${formatBackupTimestamp()}`;
+      const existingBackup = await sftpStat(sftp, backupPath);
+      if (existingBackup) {
+        await sftpUnlink(sftp, backupPath);
+      }
+      await sftpRename(sftp, directCandidate, backupPath);
+      targetFilePath = directCandidate;
+    } else if (overwrite) {
+      targetFilePath = directCandidate;
+    } else {
+      targetFilePath = await resolveAvailableRemotePath(sftp, targetDir, targetBaseName);
+    }
+  } else {
+    targetFilePath = directCandidate;
+  }
+
+  return {
+    remotePath: targetFilePath,
+    remoteDirectory: targetDir,
+    backupPath
+  };
+}
+
 async function uploadLocalFileToSshSession(sessionId, uploadItem) {
   const session = sshSessions.get(String(sessionId));
-  const uploadId = uploadItem.uploadId;
+  const uploadId = uploadItem.uploadId || generateSshUploadId();
   const localPath = String(uploadItem.localPath || '');
   const fileName = String(uploadItem.fileName || path.basename(localPath) || 'file');
 
   if (!session || session.closed || !session.client) {
+    const message = 'SSH 会话不可用，无法上传文件';
     broadcastSshUploadEvent(sessionId, {
       uploadId,
       fileName,
       status: 'error',
       progress: 0,
-      message: 'SSH 会话不可用，无法上传文件'
+      message
     });
-    return;
+    return { success: false, uploadId, fileName, localPath, error: message };
   }
 
   let localStat = null;
   try {
     localStat = await fs.promises.stat(localPath);
   } catch (error) {
+    const message = `读取本地文件失败: ${error.message}`;
     broadcastSshUploadEvent(sessionId, {
       uploadId,
       fileName,
       status: 'error',
       progress: 0,
-      message: `读取本地文件失败: ${error.message}`
+      message
     });
-    return;
+    return { success: false, uploadId, fileName, localPath, error: message };
   }
 
   if (!localStat.isFile()) {
+    const message = `仅支持上传文件: ${fileName}`;
     broadcastSshUploadEvent(sessionId, {
       uploadId,
       fileName,
       status: 'error',
       progress: 0,
-      message: `仅支持上传文件: ${fileName}`
+      message
     });
-    return;
+    return { success: false, uploadId, fileName, localPath, error: message };
   }
 
   let sftp = null;
   let remotePath = '';
+  let backupPath = '';
   try {
     sftp = await openSftpChannel(session.client);
-    const remoteDirectory = await resolveSshUploadDirectory(session, sftp);
-    remotePath = await resolveAvailableRemotePath(sftp, remoteDirectory, fileName);
+    const resolvedTarget = await resolveUploadTargetRemotePath(session, sftp, uploadItem, fileName);
+    remotePath = resolvedTarget.remotePath;
+    backupPath = resolvedTarget.backupPath;
 
     broadcastSshUploadEvent(sessionId, {
       uploadId,
       fileName,
+      localPath,
       remotePath,
+      backupPath,
       totalBytes: localStat.size,
       transferredBytes: 0,
       progress: 0,
       status: 'uploading',
-      message: `开始上传 ${fileName}`
+      message: backupPath
+        ? `已备份旧文件为 ${path.posix.basename(backupPath)}，正在上传 ${fileName}`
+        : `开始上传 ${fileName} -> ${remotePath}`
     });
+
+    const parsedMode = parseRemoteFileMode(uploadItem.mode);
 
     await new Promise((resolve, reject) => {
       let transferredBytes = 0;
@@ -789,30 +1779,24 @@ async function uploadLocalFileToSshSession(sessionId, uploadItem) {
       let lastReportedBytes = 0;
 
       const readStream = fs.createReadStream(localPath);
-      const writeStream = sftp.createWriteStream(remotePath, {
-        flags: 'w'
-      });
+      const writeOptions = { flags: 'w' };
+      if (parsedMode !== null) {
+        writeOptions.mode = parsedMode;
+      }
+      const writeStream = sftp.createWriteStream(remotePath, writeOptions);
 
       const finish = () => {
         if (completed) return;
         completed = true;
         transferredBytes = localStat.size;
-        broadcastSshUploadEvent(sessionId, {
-          uploadId,
-          fileName,
-          remotePath,
-          totalBytes: localStat.size,
-          transferredBytes,
-          progress: 100,
-          status: 'completed',
-          message: `已上传 ${fileName} 到 ${remotePath}`
-        });
         resolve();
       };
 
       const fail = (error) => {
         if (completed) return;
         completed = true;
+        try { readStream.destroy(); } catch (e) {}
+        try { writeStream.destroy(); } catch (e) {}
         reject(error);
       };
 
@@ -829,7 +1813,9 @@ async function uploadLocalFileToSshSession(sessionId, uploadItem) {
         broadcastSshUploadEvent(sessionId, {
           uploadId,
           fileName,
+          localPath,
           remotePath,
+          backupPath,
           totalBytes: localStat.size,
           transferredBytes,
           progress,
@@ -848,37 +1834,99 @@ async function uploadLocalFileToSshSession(sessionId, uploadItem) {
 
       readStream.pipe(writeStream);
     });
-  } catch (error) {
+
+    if (parsedMode !== null) {
+      try {
+        await sftpChmod(sftp, remotePath, parsedMode);
+      } catch (chmodError) {
+        // ignore chmod failure on filesystems that don't support it
+      }
+    }
+
+    const doneMessage = backupPath
+      ? `已上传 ${fileName} 到 ${remotePath}（旧文件已备份至 ${backupPath}）`
+      : `已上传 ${fileName} 到 ${remotePath}`;
+
     broadcastSshUploadEvent(sessionId, {
       uploadId,
       fileName,
+      localPath,
       remotePath,
+      backupPath,
+      totalBytes: localStat.size,
+      transferredBytes: localStat.size,
+      progress: 100,
+      status: 'completed',
+      message: doneMessage
+    });
+
+    return {
+      success: true,
+      uploadId,
+      fileName,
+      localPath,
+      remotePath,
+      backupPath,
+      totalBytes: localStat.size
+    };
+  } catch (error) {
+    const errorMessage = `上传 ${fileName} 失败: ${error.message}`;
+    broadcastSshUploadEvent(sessionId, {
+      uploadId,
+      fileName,
+      localPath,
+      remotePath,
+      backupPath,
       totalBytes: localStat?.size || 0,
       progress: 0,
       status: 'error',
-      message: `上传 ${fileName} 失败: ${error.message}`
+      message: errorMessage
     });
+    return {
+      success: false,
+      uploadId,
+      fileName,
+      localPath,
+      remotePath,
+      backupPath,
+      error: error.message
+    };
   } finally {
     closeSftpChannel(sftp);
   }
 }
 
-function queueSshSessionUploads(sessionId, localPaths) {
+function queueSshSessionUploads(sessionId, localPaths, options = {}) {
   const session = sshSessions.get(String(sessionId));
   if (!session || session.closed || !session.client) {
     throw new Error('SSH 会话不可用');
   }
 
+  const targetDirectory = String(options.targetDirectory || '').trim();
+  const remotePath = String(options.remotePath || '').trim();
+  const overwrite = Boolean(options.overwrite);
+  const backupExisting = Boolean(options.backupExisting);
+  const createDirs = options.createDirs !== false;
+  const mode = options.mode;
+
   const uploadItems = localPaths.map((localPath) => ({
     uploadId: generateSshUploadId(),
     localPath,
-    fileName: path.basename(localPath)
+    fileName: path.basename(localPath),
+    targetDirectory,
+    remotePath: localPaths.length === 1 ? remotePath : '',
+    overwrite,
+    backupExisting,
+    createDirs,
+    mode
   }));
 
   uploadItems.forEach((item) => {
     broadcastSshUploadEvent(sessionId, {
       uploadId: item.uploadId,
       fileName: item.fileName,
+      localPath: item.localPath,
+      remotePath: item.remotePath || item.targetDirectory || '',
       progress: 0,
       status: 'queued',
       message: `等待上传 ${item.fileName}`
@@ -886,15 +1934,27 @@ function queueSshSessionUploads(sessionId, localPaths) {
   });
 
   const runUploads = async () => {
+    const results = [];
     for (const item of uploadItems) {
-      await uploadLocalFileToSshSession(sessionId, item);
+      const res = await uploadLocalFileToSshSession(sessionId, item);
+      results.push(res);
     }
+    return results;
   };
 
   const previousQueue = session.uploadQueue || Promise.resolve();
-  session.uploadQueue = previousQueue
+  const currentTaskPromise = previousQueue
     .catch(() => {})
     .then(runUploads);
+
+  session.uploadQueue = currentTaskPromise.catch(() => {});
+
+  if (options.waitForCompletion) {
+    return currentTaskPromise.then((results) => ({
+      acceptedCount: uploadItems.length,
+      results
+    }));
+  }
 
   return uploadItems.length;
 }
@@ -986,6 +2046,7 @@ async function downloadRemoteFileFromSshSession(sessionId, downloadItem) {
   const tempLocalPath = localPath ? `${localPath}.todox-${downloadId}.part` : '';
 
   if (!session || session.closed || !session.client) {
+    const message = 'SSH 会话不可用，无法下载文件';
     broadcastSshDownloadEvent(sessionId, {
       downloadId,
       fileName,
@@ -993,12 +2054,13 @@ async function downloadRemoteFileFromSshSession(sessionId, downloadItem) {
       localPath,
       progress: 0,
       status: 'error',
-      message: 'SSH 会话不可用，无法下载文件'
+      message
     });
-    return;
+    return { success: false, downloadId, fileName, remotePath, localPath, error: message };
   }
 
   if (!remotePath || !localPath) {
+    const message = '下载参数不完整';
     broadcastSshDownloadEvent(sessionId, {
       downloadId,
       fileName,
@@ -1006,9 +2068,9 @@ async function downloadRemoteFileFromSshSession(sessionId, downloadItem) {
       localPath,
       progress: 0,
       status: 'error',
-      message: '下载参数不完整'
+      message
     });
-    return;
+    return { success: false, downloadId, fileName, remotePath, localPath, error: message };
   }
 
   let sftp = null;
@@ -1129,6 +2191,15 @@ async function downloadRemoteFileFromSshSession(sessionId, downloadItem) {
 
       readStream.pipe(writeStream);
     });
+
+    return {
+      success: true,
+      downloadId,
+      fileName,
+      remotePath,
+      localPath,
+      totalBytes: Number(remoteStat?.size || 0)
+    };
   } catch (error) {
     try {
       if (tempLocalPath && fs.existsSync(tempLocalPath)) {
@@ -1148,12 +2219,20 @@ async function downloadRemoteFileFromSshSession(sessionId, downloadItem) {
       status: 'error',
       message: `下载 ${fileName} 失败: ${error.message}`
     });
+    return {
+      success: false,
+      downloadId,
+      fileName,
+      remotePath,
+      localPath,
+      error: error.message
+    };
   } finally {
     closeSftpChannel(sftp);
   }
 }
 
-function queueSshSessionDownload(sessionId, downloadItem) {
+function queueSshSessionDownload(sessionId, downloadItem, options = {}) {
   const session = sshSessions.get(String(sessionId));
   if (!session || session.closed || !session.client) {
     throw new Error('SSH 会话不可用');
@@ -1170,9 +2249,15 @@ function queueSshSessionDownload(sessionId, downloadItem) {
   });
 
   const previousQueue = session.uploadQueue || Promise.resolve();
-  session.uploadQueue = previousQueue
+  const taskPromise = previousQueue
     .catch(() => {})
     .then(() => downloadRemoteFileFromSshSession(sessionId, downloadItem));
+
+  session.uploadQueue = taskPromise.catch(() => {});
+
+  if (options.waitForCompletion) {
+    return taskPromise;
+  }
 
   return true;
 }
@@ -1600,26 +2685,220 @@ async function createSocksProxySocket(connection, proxyPassword) {
   return result.socket;
 }
 
-async function createEmbeddedSshSession(connection) {
+const SSH_RECENT_OUTPUT_MAX_CHARS = 65536;
+
+function stripAnsiCodes(text = '') {
+  return String(text || '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b[@-Z\\-_]/g, '');
+}
+
+function formatForXtermDisplay(text = '') {
+  return String(text || '').replace(/\r?\n/g, '\r\n');
+}
+
+function appendSshSessionOutput(session, text) {
+  if (!session || !text) return;
+  const next = `${session.recentOutput || ''}${String(text)}`;
+  session.recentOutput = next.length > SSH_RECENT_OUTPUT_MAX_CHARS
+    ? next.slice(next.length - SSH_RECENT_OUTPUT_MAX_CHARS)
+    : next;
+}
+
+function resolveTildePathWithHome(candidatePath, homeDir) {
+  const trimmed = String(candidatePath || '').trim();
+  if (!trimmed) return '';
+  if (trimmed === '~') {
+    return homeDir || '~';
+  }
+  if (trimmed.startsWith('~/')) {
+    return homeDir ? path.posix.join(homeDir, trimmed.slice(2)) : trimmed;
+  }
+  return trimmed;
+}
+
+function detectTerminalCwdFromChunk(session, text) {
+  if (!session || !text) return;
+  const raw = String(text);
+  let detected = '';
+
+  const osc7Regex = /\x1b\]7;file:\/\/[^/]*([^\x07\x1b]+)(?:\x07|\x1b\\)/g;
+  let osc7Match = null;
+  while ((osc7Match = osc7Regex.exec(raw)) !== null) {
+    try {
+      const decoded = decodeURIComponent(osc7Match[1] || '').trim();
+      if (decoded.startsWith('/')) {
+        detected = path.posix.normalize(decoded);
+      }
+    } catch (error) {
+      // ignore malformed URI
+    }
+  }
+
+  if (!detected) {
+    const oscTitleRegex = /\x1b\][02];([^\x07\x1b]{1,300})(?:\x07|\x1b\\)/g;
+    let titleMatch = null;
+    while ((titleMatch = oscTitleRegex.exec(raw)) !== null) {
+      const title = String(titleMatch[1] || '').trim();
+      const colonMatch = /:\s*(~(?:\/[^\r\n\x07\x1b]*)?|\/[^\r\n\x07\x1b]*)\s*$/.exec(title);
+      if (colonMatch && colonMatch[1]) {
+        detected = resolveTildePathWithHome(colonMatch[1], session.homeDir);
+      } else {
+        const bracketMatch = /\[[^\]\s]+\s+(~(?:\/[^\]\r\n\x07\x1b]*)?|\/[^\]\r\n\x07\x1b]*)\]\s*$/.exec(title);
+        if (bracketMatch && bracketMatch[1]) {
+          detected = resolveTildePathWithHome(bracketMatch[1], session.homeDir);
+        }
+      }
+    }
+  }
+
+  if (detected && detected !== session.terminalCwd) {
+    session.terminalCwd = detected;
+    broadcastSshSessionEvent({
+      type: 'cwd',
+      sessionId: session.id,
+      connectionId: session.connectionId || '',
+      cwd: detected,
+      uploadDir: session.remoteUploadDir || detected || session.homeDir || ''
+    });
+  }
+}
+
+function formatSshSessionTarget(profile = {}) {
+  const auth = profile.username ? `${profile.username}@` : '';
+  const portSuffix = profile.port && Number(profile.port) !== 22 ? `:${profile.port}` : '';
+  return `${auth}${profile.host || ''}${portSuffix}`;
+}
+
+function getActiveSshSessionsForRenderer(options = {}) {
+  const includeRecentOutput = Boolean(options.includeRecentOutput);
+  const sessions = [];
+  for (const session of sshSessions.values()) {
+    if (!session || session.closed) continue;
+    sessions.push({
+      sessionId: session.id,
+      connectionId: session.connectionId || '',
+      title: session.title || session.profile?.name || session.profile?.host || 'SSH',
+      target: session.target || formatSshSessionTarget(session.profile),
+      username: session.profile?.username || '',
+      host: session.profile?.host || '',
+      port: session.profile?.port || 22,
+      type: 'ssh',
+      status: session.status || 'connecting',
+      message: session.message || '',
+      homeDir: session.homeDir || '',
+      terminalCwd: session.terminalCwd || '',
+      remoteUploadDir: session.remoteUploadDir || '',
+      effectiveUploadDir: session.remoteUploadDir || session.terminalCwd || session.homeDir || '',
+      recentOutput: includeRecentOutput ? (session.recentOutput || '') : undefined
+    });
+  }
+  return sessions;
+}
+
+async function setSshSessionUploadDirectory(sessionId, remoteDirectory = '') {
+  const session = sshSessions.get(String(sessionId || ''));
+  if (!session || session.closed || !session.client) {
+    throw new Error('SSH 会话不可用');
+  }
+
+  const trimmed = String(remoteDirectory || '').trim();
+  if (!trimmed) {
+    session.remoteUploadDir = '';
+    const effectiveDir = session.terminalCwd || session.homeDir || '';
+    broadcastSshSessionEvent({
+      type: 'cwd',
+      sessionId: session.id,
+      connectionId: session.connectionId || '',
+      cwd: session.terminalCwd || session.homeDir || '',
+      uploadDir: effectiveDir,
+      customUploadDir: ''
+    });
+    return {
+      remoteUploadDir: '',
+      effectiveUploadDir: effectiveDir
+    };
+  }
+
+  let sftp = null;
+  try {
+    sftp = await openSftpChannel(session.client);
+    const normalizedDir = await normalizeRemoteSftpPath(session, sftp, trimmed);
+    session.remoteUploadDir = normalizedDir;
+    broadcastSshSessionEvent({
+      type: 'cwd',
+      sessionId: session.id,
+      connectionId: session.connectionId || '',
+      cwd: session.terminalCwd || session.homeDir || '',
+      uploadDir: normalizedDir,
+      customUploadDir: normalizedDir
+    });
+    return {
+      remoteUploadDir: normalizedDir,
+      effectiveUploadDir: normalizedDir
+    };
+  } finally {
+    closeSftpChannel(sftp);
+  }
+}
+
+async function createEmbeddedSshSession(connection, options = {}) {
   const { normalized, connectOptions, proxyPassword } = buildEmbeddedSshOptions(connection);
   const sessionId = generateSshSessionId();
   const client = new SshClient();
+  const target = formatSshSessionTarget(normalized);
+  const title = normalized.name || normalized.host;
 
+  let resolveReady;
+  let rejectReady;
+  let readySettled = false;
+  const readyPromise = new Promise((resolve, reject) => {
+    resolveReady = (val) => {
+      if (!readySettled) {
+        readySettled = true;
+        resolve(val);
+      }
+    };
+    rejectReady = (err) => {
+      if (!readySettled) {
+        readySettled = true;
+        reject(err);
+      }
+    };
+  });
+  readyPromise.catch(() => {});
+
+  const initialMessage = `正在连接 ${normalized.username}@${normalized.host}...`;
   sshSessions.set(sessionId, {
     id: sessionId,
     client,
     stream: null,
     closed: false,
     connectionId: normalized.id || '',
+    title,
+    target,
+    status: 'connecting',
+    message: initialMessage,
     profile: {
       ...normalized,
       password: ''
     },
+    homeDir: '',
+    terminalCwd: '',
     remoteUploadDir: '',
+    recentOutput: '',
+    readyPromise,
     uploadQueue: Promise.resolve()
   });
 
   client.on('ready', () => {
+    const currentSession = sshSessions.get(sessionId);
+    if (currentSession) {
+      currentSession.status = 'connected';
+      currentSession.message = `已连接到 ${normalized.username}@${normalized.host}`;
+    }
+
     broadcastSshSessionEvent({
       type: 'status',
       status: 'connected',
@@ -1627,6 +2906,32 @@ async function createEmbeddedSshSession(connection) {
       connectionId: normalized.id || '',
       message: `已连接到 ${normalized.username}@${normalized.host}`
     });
+
+    (async () => {
+      let sftp = null;
+      try {
+        const liveSession = sshSessions.get(sessionId);
+        if (!liveSession || liveSession.closed) return;
+        sftp = await openSftpChannel(client);
+        const homeDir = await resolveSshHomeDirectory(liveSession, sftp);
+        if (homeDir && liveSession && !liveSession.closed) {
+          if (liveSession.terminalCwd && liveSession.terminalCwd.startsWith('~')) {
+            liveSession.terminalCwd = resolveTildePathWithHome(liveSession.terminalCwd, homeDir);
+          }
+          broadcastSshSessionEvent({
+            type: 'cwd',
+            sessionId,
+            connectionId: normalized.id || '',
+            cwd: liveSession.terminalCwd || homeDir,
+            uploadDir: liveSession.remoteUploadDir || liveSession.terminalCwd || homeDir
+          });
+        }
+      } catch (e) {
+        // ignore SFTP home lookup error
+      } finally {
+        closeSftpChannel(sftp);
+      }
+    })();
 
     client.shell(
       {
@@ -1636,6 +2941,11 @@ async function createEmbeddedSshSession(connection) {
       },
       (error, stream) => {
         if (error) {
+          const errSession = sshSessions.get(sessionId);
+          if (errSession) {
+            errSession.status = 'error';
+            errSession.message = error.message;
+          }
           broadcastSshSessionEvent({
             type: 'status',
             status: 'error',
@@ -1643,6 +2953,7 @@ async function createEmbeddedSshSession(connection) {
             connectionId: normalized.id || '',
             message: error.message
           });
+          rejectReady(error);
           try {
             client.end();
           } catch (closeError) {
@@ -1654,6 +2965,7 @@ async function createEmbeddedSshSession(connection) {
 
         const session = sshSessions.get(sessionId);
         if (!session || session.closed) {
+          rejectReady(new Error('SSH 会话已关闭'));
           try {
             stream.end();
           } catch (closeError) {
@@ -1670,20 +2982,25 @@ async function createEmbeddedSshSession(connection) {
         session.stream = stream;
 
         stream.on('data', (chunk) => {
+          const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+          appendSshSessionOutput(session, text);
+          detectTerminalCwdFromChunk(session, text);
           broadcastSshSessionEvent({
             type: 'data',
             sessionId,
             connectionId: normalized.id || '',
-            data: Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+            data: text
           });
         });
 
         stream.stderr?.on('data', (chunk) => {
+          const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+          appendSshSessionOutput(session, text);
           broadcastSshSessionEvent({
             type: 'data',
             sessionId,
             connectionId: normalized.id || '',
-            data: Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+            data: text
           });
         });
 
@@ -1702,11 +3019,19 @@ async function createEmbeddedSshSession(connection) {
         if (db && normalized.id) {
           db.touchSshConnection(normalized.id, new Date().toISOString());
         }
+
+        resolveReady(session);
       }
     );
   });
 
   client.on('error', (error) => {
+    const session = sshSessions.get(sessionId);
+    if (session) {
+      session.status = 'error';
+      session.message = error.message;
+    }
+    rejectReady(error);
     broadcastSshSessionEvent({
       type: 'status',
       status: 'error',
@@ -1717,6 +3042,7 @@ async function createEmbeddedSshSession(connection) {
   });
 
   client.on('close', (hadError) => {
+    rejectReady(new Error(hadError ? 'SSH 连接异常关闭' : 'SSH 连接已关闭'));
     finalizeSshSession(sessionId, { reason: hadError ? 'error' : 'remote-close' });
   });
 
@@ -1725,7 +3051,7 @@ async function createEmbeddedSshSession(connection) {
     status: 'connecting',
     sessionId,
     connectionId: normalized.id || '',
-    message: `正在连接 ${normalized.username}@${normalized.host}...`
+    message: initialMessage
   });
 
   if (normalized.proxyType === 'socks5') {
@@ -1734,13 +3060,179 @@ async function createEmbeddedSshSession(connection) {
 
   client.connect(connectOptions);
 
+  if (options.waitForReady) {
+    await readyPromise;
+  }
+
   return {
     sessionId,
+    title,
+    target,
     username: normalized.username,
     host: normalized.host,
     port: normalized.port,
     connectionId: normalized.id || ''
   };
+}
+
+function buildRemoteCdExpression(cwdInput) {
+  const trimmed = String(cwdInput || '').trim();
+  if (!trimmed || trimmed === '.') return '';
+  if (trimmed === '~') return 'cd ~';
+  if (trimmed.startsWith('~/')) {
+    return `cd ~/${quotePosixShellArg(trimmed.slice(2))}`;
+  }
+  return `cd ${quotePosixShellArg(trimmed)}`;
+}
+
+async function execSshSessionCommand(sessionId, options = {}) {
+  const session = sshSessions.get(String(sessionId || ''));
+  if (!session || session.closed || !session.client) {
+    throw new Error('SSH 会话不可用或尚未连接');
+  }
+
+  if (session.status === 'connecting' && session.readyPromise) {
+    await session.readyPromise;
+  }
+
+  const command = String(options.command || '').trim();
+  if (!command) {
+    throw new Error('要执行的命令不能为空');
+  }
+
+  const cwd = String(options.cwd || '').trim();
+  const timeoutMs = Math.min(Math.max(Number(options.timeoutMs) || 60000, 1000), 600000);
+  const echoToTerminal = options.echoToTerminal !== false;
+  const cdExpr = buildRemoteCdExpression(cwd);
+  const actualCommand = cdExpr ? `${cdExpr} && ${command}` : command;
+  const startedAt = Date.now();
+  const maxCaptureChars = 131072;
+
+  if (cwd && cwd.startsWith('/')) {
+    session.terminalCwd = path.posix.normalize(cwd);
+    broadcastSshSessionEvent({
+      type: 'cwd',
+      sessionId: session.id,
+      connectionId: session.connectionId || '',
+      cwd: session.terminalCwd,
+      uploadDir: session.remoteUploadDir || session.terminalCwd
+    });
+  }
+
+  if (echoToTerminal) {
+    const headerLine = `\r\n\x1b[36m[MCP]${cwd ? ` (${cwd})` : ''} $ ${command}\x1b[0m\r\n`;
+    appendSshSessionOutput(session, headerLine);
+    broadcastSshSessionEvent({
+      type: 'data',
+      sessionId: session.id,
+      connectionId: session.connectionId || '',
+      data: headerLine
+    });
+  }
+
+  return new Promise((resolve, reject) => {
+    session.client.exec(actualCommand, (error, stream) => {
+      if (error) {
+        if (echoToTerminal) {
+          const errLine = `\x1b[31m[MCP 执行失败] ${error.message}\x1b[0m\r\n`;
+          appendSshSessionOutput(session, errLine);
+          broadcastSshSessionEvent({
+            type: 'data',
+            sessionId: session.id,
+            connectionId: session.connectionId || '',
+            data: errLine
+          });
+        }
+        reject(error);
+        return;
+      }
+
+      let stdout = '';
+      let stderr = '';
+      let stdoutTruncated = false;
+      let stderrTruncated = false;
+      let timedOut = false;
+      let finished = false;
+
+      const timer = setTimeout(() => {
+        if (finished) return;
+        timedOut = true;
+        try {
+          stream.signal?.('TERM');
+        } catch (e) {}
+        try {
+          stream.close();
+        } catch (e) {}
+      }, timeoutMs);
+
+      const handleChunk = (chunk, isStderr = false) => {
+        const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+        if (!text) return;
+
+        if (isStderr) {
+          if (stderr.length < maxCaptureChars) {
+            stderr += text.slice(0, maxCaptureChars - stderr.length);
+          } else {
+            stderrTruncated = true;
+          }
+        } else {
+          if (stdout.length < maxCaptureChars) {
+            stdout += text.slice(0, maxCaptureChars - stdout.length);
+          } else {
+            stdoutTruncated = true;
+          }
+        }
+
+        if (echoToTerminal) {
+          const displayChunk = formatForXtermDisplay(text);
+          appendSshSessionOutput(session, displayChunk);
+          broadcastSshSessionEvent({
+            type: 'data',
+            sessionId: session.id,
+            connectionId: session.connectionId || '',
+            data: displayChunk
+          });
+        }
+      };
+
+      stream.on('data', (chunk) => handleChunk(chunk, false));
+      stream.stderr?.on('data', (chunk) => handleChunk(chunk, true));
+
+      stream.on('close', (code, signal) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        const durationMs = Date.now() - startedAt;
+        const exitCode = typeof code === 'number' ? code : (timedOut ? 124 : -1);
+
+        if (echoToTerminal) {
+          const needsLeadingNewline = (stdout && !stdout.endsWith('\n')) || (stderr && !stderr.endsWith('\n'));
+          const prefix = needsLeadingNewline ? '\r\n' : '';
+          const footerLine = timedOut
+            ? `${prefix}\x1b[33m[MCP 命令超时] 已超过 ${timeoutMs}ms 中止\x1b[0m\r\n`
+            : (exitCode === 0
+              ? `${prefix}\x1b[32m[MCP 完成] exitCode=0 (${durationMs}ms)\x1b[0m\r\n`
+              : `${prefix}\x1b[31m[MCP 退出] exitCode=${exitCode} (${durationMs}ms)\x1b[0m\r\n`);
+          appendSshSessionOutput(session, footerLine);
+          broadcastSshSessionEvent({
+            type: 'data',
+            sessionId: session.id,
+            connectionId: session.connectionId || '',
+            data: footerLine
+          });
+        }
+
+        resolve({
+          exitCode,
+          signal: signal ? String(signal) : '',
+          timedOut,
+          durationMs,
+          stdout: stdoutTruncated ? `${stdout}\n...[stdout 已截断]` : stdout,
+          stderr: stderrTruncated ? `${stderr}\n...[stderr 已截断]` : stderr
+        });
+      });
+    });
+  });
 }
 
 function startToolboxHttpServer() {
@@ -2325,6 +3817,7 @@ app.whenReady().then(() => {
   
   createWindow();
   createTray();
+  initMcpServerOnStartup();
 
   powerMonitor.on('lock-screen', () => {
     hideQuickWindow();
@@ -2363,6 +3856,9 @@ app.on('before-quit', () => {
   if (toolboxHttpServer) {
     toolboxHttpServer.close();
     toolboxHttpServer = null;
+  }
+  if (mcpServer) {
+    mcpServer.stop().catch(() => {});
   }
   for (const [sessionId, session] of sshSessions.entries()) {
     try {
@@ -2431,6 +3927,90 @@ ipcMain.handle('toolbox-http-stop', async () => {
 
 ipcMain.handle('toolbox-http-status', async () => {
   return { success: true, ...toolboxHttpStatus };
+});
+
+// IPC 通信处理 - 本地 MCP 服务
+ipcMain.handle('mcp-get-status', async () => {
+  const settings = getMcpServerSettings();
+  const instance = getOrCreateMcpServerInstance();
+  return {
+    success: true,
+    enabled: settings.enabled,
+    ...instance.getStatus(),
+    configuredPort: settings.port,
+    configuredHost: settings.host
+  };
+});
+
+ipcMain.handle('mcp-start', async (event, options = {}) => {
+  try {
+    const settings = saveMcpServerSettings({
+      ...(options || {}),
+      enabled: true
+    });
+    const instance = getOrCreateMcpServerInstance();
+    const status = await instance.start({
+      host: settings.host,
+      port: settings.port
+    });
+    return {
+      ...status,
+      enabled: settings.enabled,
+      configuredPort: settings.port,
+      configuredHost: settings.host
+    };
+  } catch (error) {
+    return {
+      success: false,
+      error: error.message
+    };
+  }
+});
+
+ipcMain.handle('mcp-stop', async () => {
+  try {
+    const settings = saveMcpServerSettings({ enabled: false });
+    const instance = getOrCreateMcpServerInstance();
+    const status = await instance.stop();
+    return {
+      ...status,
+      enabled: settings.enabled,
+      configuredPort: settings.port,
+      configuredHost: settings.host
+    };
+  } catch (error) {
+    return {
+      success: false,
+      error: error.message
+    };
+  }
+});
+
+ipcMain.handle('mcp-save-settings', async (event, nextSettings = {}) => {
+  try {
+    const settings = saveMcpServerSettings(nextSettings || {});
+    const instance = getOrCreateMcpServerInstance();
+    let status;
+    if (settings.enabled) {
+      status = await instance.start({
+        host: settings.host,
+        port: settings.port
+      });
+    } else {
+      status = await instance.stop();
+    }
+    return {
+      ...status,
+      enabled: settings.enabled,
+      configuredPort: settings.port,
+      configuredHost: settings.host
+    };
+  } catch (error) {
+    return {
+      success: false,
+      error: error.message
+    };
+  }
 });
 
 // IPC 通信处理 - SSH 连接器
@@ -2556,7 +4136,7 @@ ipcMain.handle('connect-ssh-native-session', async (event, connection) => {
   }
 });
 
-ipcMain.handle('upload-ssh-session-files', async (event, sessionId, localPaths) => {
+ipcMain.handle('upload-ssh-session-files', async (event, sessionId, localPaths, uploadOptions = {}) => {
   try {
     const normalizedSessionId = String(sessionId || '').trim();
     const acceptedPaths = Array.from(new Set((Array.isArray(localPaths) ? localPaths : [])
@@ -2571,7 +4151,16 @@ ipcMain.handle('upload-ssh-session-files', async (event, sessionId, localPaths) 
       throw new Error('没有可上传的本地文件');
     }
 
-    const acceptedCount = queueSshSessionUploads(normalizedSessionId, acceptedPaths);
+    const safeOptions = uploadOptions && typeof uploadOptions === 'object'
+      ? {
+          targetDirectory: String(uploadOptions.targetDirectory || '').trim(),
+          overwrite: Boolean(uploadOptions.overwrite),
+          backupExisting: Boolean(uploadOptions.backupExisting),
+          createDirs: uploadOptions.createDirs !== false
+        }
+      : {};
+
+    const acceptedCount = queueSshSessionUploads(normalizedSessionId, acceptedPaths, safeOptions);
     return {
       success: true,
       acceptedCount
@@ -2579,6 +4168,72 @@ ipcMain.handle('upload-ssh-session-files', async (event, sessionId, localPaths) 
   } catch (error) {
     console.error('启动 SSH 文件上传失败:', error);
     return { success: false, error: error.message };
+  }
+});
+
+ipcMain.handle('select-and-upload-ssh-files', async (event, sessionId, uploadOptions = {}) => {
+  try {
+    const normalizedSessionId = String(sessionId || '').trim();
+    if (!normalizedSessionId) {
+      throw new Error('会话 ID 不能为空');
+    }
+
+    const openResult = await dialog.showOpenDialog(mainWindow, {
+      title: '选择要上传到服务器的文件',
+      properties: ['openFile', 'multiSelections']
+    });
+
+    if (openResult.canceled || !Array.isArray(openResult.filePaths) || openResult.filePaths.length === 0) {
+      return { success: false, canceled: true };
+    }
+
+    const safeOptions = uploadOptions && typeof uploadOptions === 'object'
+      ? {
+          targetDirectory: String(uploadOptions.targetDirectory || '').trim(),
+          overwrite: Boolean(uploadOptions.overwrite),
+          backupExisting: Boolean(uploadOptions.backupExisting),
+          createDirs: uploadOptions.createDirs !== false
+        }
+      : {};
+
+    const acceptedCount = queueSshSessionUploads(normalizedSessionId, openResult.filePaths.slice(0, 50), safeOptions);
+    return {
+      success: true,
+      acceptedCount
+    };
+  } catch (error) {
+    console.error('选择并上传 SSH 文件失败:', error);
+    return { success: false, error: error.message };
+  }
+});
+
+ipcMain.handle('set-ssh-session-upload-dir', async (event, sessionId, remoteDirectory) => {
+  try {
+    const result = await setSshSessionUploadDirectory(sessionId, remoteDirectory);
+    return {
+      success: true,
+      ...result
+    };
+  } catch (error) {
+    return {
+      success: false,
+      error: error.message
+    };
+  }
+});
+
+ipcMain.handle('get-active-ssh-sessions', async (event, options = {}) => {
+  try {
+    return {
+      success: true,
+      sessions: getActiveSshSessionsForRenderer(options || {})
+    };
+  } catch (error) {
+    return {
+      success: false,
+      error: error.message,
+      sessions: []
+    };
   }
 });
 
