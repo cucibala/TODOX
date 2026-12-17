@@ -364,6 +364,94 @@ function notifyMcpUiAction(payload = {}) {
   }
 }
 
+const MCP_MAX_EXEC_LOGS = 100;
+const MCP_MAX_SINGLE_LOG_CHARS = 65536;
+const mcpExecutionLogs = [];
+
+function broadcastMcpExecEvent(payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('mcp-exec-event', payload);
+  }
+}
+
+function createMcpExecLog(init = {}) {
+  const entry = {
+    id: `mcp_exec_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    toolName: String(init.toolName || ''),
+    kind: String(init.kind || 'command'),
+    title: String(init.title || ''),
+    command: String(init.command || ''),
+    cwd: String(init.cwd || ''),
+    target: String(init.target || ''),
+    sessionId: String(init.sessionId || ''),
+    status: init.status || 'running',
+    exitCode: init.exitCode !== undefined ? init.exitCode : null,
+    durationMs: init.durationMs !== undefined ? init.durationMs : null,
+    output: String(init.output || ''),
+    startedAt: new Date().toISOString()
+  };
+
+  mcpExecutionLogs.push(entry);
+  if (mcpExecutionLogs.length > MCP_MAX_EXEC_LOGS) {
+    mcpExecutionLogs.splice(0, mcpExecutionLogs.length - MCP_MAX_EXEC_LOGS);
+  }
+
+  broadcastMcpExecEvent({
+    type: 'start',
+    entry: { ...entry }
+  });
+  return entry;
+}
+
+function appendMcpExecLogOutput(logId, chunk) {
+  const text = String(chunk || '');
+  if (!logId || !text) return;
+  const entry = mcpExecutionLogs.find(item => item.id === logId);
+  if (!entry) return;
+
+  if (entry.output.length < MCP_MAX_SINGLE_LOG_CHARS) {
+    const remaining = MCP_MAX_SINGLE_LOG_CHARS - entry.output.length;
+    const slice = text.slice(0, remaining);
+    entry.output += slice;
+    broadcastMcpExecEvent({
+      type: 'output',
+      id: logId,
+      chunk: slice
+    });
+  }
+}
+
+function finishMcpExecLog(logId, patch = {}) {
+  if (!logId) return;
+  const entry = mcpExecutionLogs.find(item => item.id === logId);
+  if (!entry) return;
+
+  if (patch.status) entry.status = patch.status;
+  if (patch.exitCode !== undefined) entry.exitCode = patch.exitCode;
+  if (patch.durationMs !== undefined) entry.durationMs = patch.durationMs;
+  if (patch.target) entry.target = patch.target;
+  if (patch.cwd) entry.cwd = patch.cwd;
+  if (patch.output !== undefined) entry.output = String(patch.output);
+
+  broadcastMcpExecEvent({
+    type: 'finish',
+    id: logId,
+    patch: {
+      status: entry.status,
+      exitCode: entry.exitCode,
+      durationMs: entry.durationMs,
+      target: entry.target,
+      cwd: entry.cwd,
+      output: patch.output !== undefined ? entry.output : undefined
+    }
+  });
+}
+
+function clearMcpExecLogs() {
+  mcpExecutionLogs.length = 0;
+  broadcastMcpExecEvent({ type: 'clear' });
+}
+
 function sanitizeSshConnectionForMcp(connection, groupName = '') {
   if (!connection) return null;
   return {
@@ -806,6 +894,8 @@ async function mcpExecSshCommand(args = {}) {
     throw new Error('command 不能为空');
   }
 
+  const effectiveCwd = String(args.cwd || '').trim() || session.terminalCwd || session.homeDir || '';
+
   notifyMcpUiAction({
     action: 'session-activated',
     toolName: 'ssh_exec_command',
@@ -814,21 +904,49 @@ async function mcpExecSshCommand(args = {}) {
     summary: `MCP 执行命令：${command.slice(0, 60)}`
   });
 
-  const execResult = await execSshSessionCommand(session.id, {
+  const logEntry = createMcpExecLog({
+    toolName: 'ssh_exec_command',
+    kind: 'command',
+    title: command,
     command,
-    cwd: args.cwd || '',
-    timeoutMs: args.timeoutMs,
-    echoToTerminal: true
+    cwd: effectiveCwd,
+    target: session.target,
+    sessionId: session.id
   });
 
-  return {
-    sessionId: session.id,
-    title: session.title,
-    target: session.target,
-    cwd: args.cwd || session.terminalCwd || session.homeDir || '',
-    command,
-    ...execResult
-  };
+  try {
+    const execResult = await execSshSessionCommand(session.id, {
+      command,
+      cwd: args.cwd || '',
+      timeoutMs: args.timeoutMs,
+      echoToTerminal: false,
+      onOutputChunk: (text) => {
+        appendMcpExecLogOutput(logEntry.id, text);
+      }
+    });
+
+    finishMcpExecLog(logEntry.id, {
+      status: execResult.exitCode === 0 && !execResult.timedOut ? 'success' : 'error',
+      exitCode: execResult.exitCode,
+      durationMs: execResult.durationMs
+    });
+
+    return {
+      sessionId: session.id,
+      title: session.title,
+      target: session.target,
+      cwd: effectiveCwd,
+      command,
+      ...execResult
+    };
+  } catch (error) {
+    finishMcpExecLog(logEntry.id, {
+      status: 'error',
+      exitCode: -1,
+      output: `${logEntry.output ? `${logEntry.output}\n` : ''}执行失败: ${error.message}`
+    });
+    throw error;
+  }
 }
 
 async function mcpTerminalInput(args = {}) {
@@ -912,6 +1030,7 @@ async function mcpUploadSshFile(args = {}) {
   const overwrite = args.overwrite !== false;
   const backupExisting = Boolean(args.backupExisting);
   const createDirs = args.createDirs !== false;
+  const startedAt = Date.now();
 
   notifyMcpUiAction({
     action: 'session-activated',
@@ -921,35 +1040,64 @@ async function mcpUploadSshFile(args = {}) {
     summary: `MCP 上传文件：${path.basename(localPath)} -> ${remotePath || '当前目录'}`
   });
 
-  const noticeLine = `\r\n\x1b[36m[MCP 上传文件] ${localPath} -> ${remotePath || session.remoteUploadDir || session.terminalCwd || session.homeDir || '~'}\x1b[0m\r\n`;
-  appendSshSessionOutput(session, noticeLine);
-  broadcastSshSessionEvent({
-    type: 'data',
-    sessionId: session.id,
-    connectionId: session.connectionId || '',
-    data: noticeLine
-  });
-
-  const uploadBatch = await queueSshSessionUploads(session.id, [localPath], {
-    remotePath,
-    overwrite,
-    backupExisting,
-    createDirs,
-    mode: args.mode,
-    waitForCompletion: true
-  });
-
-  const itemResult = uploadBatch?.results?.[0];
-  if (!itemResult || !itemResult.success) {
-    throw new Error(itemResult?.error || '文件上传失败');
-  }
-
-  return {
-    sessionId: session.id,
-    title: session.title,
+  const logEntry = createMcpExecLog({
+    toolName: 'ssh_upload_file',
+    kind: 'upload',
+    title: `上传 ${path.basename(localPath)} -> ${remotePath || session.remoteUploadDir || session.terminalCwd || session.homeDir || '~'}`,
+    command: `SFTP PUT ${localPath} -> ${remotePath || '当前目录'}`,
+    cwd: session.remoteUploadDir || session.terminalCwd || session.homeDir || '',
     target: session.target,
-    ...itemResult
-  };
+    sessionId: session.id,
+    output: `正在上传本地文件: ${localPath}\n`
+  });
+
+  try {
+    const uploadBatch = await queueSshSessionUploads(session.id, [localPath], {
+      remotePath,
+      overwrite,
+      backupExisting,
+      createDirs,
+      mode: args.mode,
+      source: 'mcp',
+      waitForCompletion: true
+    });
+
+    const itemResult = uploadBatch?.results?.[0];
+    if (!itemResult || !itemResult.success) {
+      throw new Error(itemResult?.error || '文件上传失败');
+    }
+
+    const summaryLines = [
+      `本地文件: ${itemResult.localPath}`,
+      `远程路径: ${itemResult.remotePath}`,
+      `文件大小: ${itemResult.totalBytes} bytes`
+    ];
+    if (itemResult.backupPath) {
+      summaryLines.push(`旧文件已备份至: ${itemResult.backupPath}`);
+    }
+
+    finishMcpExecLog(logEntry.id, {
+      status: 'success',
+      exitCode: 0,
+      durationMs: Date.now() - startedAt,
+      output: summaryLines.join('\n')
+    });
+
+    return {
+      sessionId: session.id,
+      title: session.title,
+      target: session.target,
+      ...itemResult
+    };
+  } catch (error) {
+    finishMcpExecLog(logEntry.id, {
+      status: 'error',
+      exitCode: 1,
+      durationMs: Date.now() - startedAt,
+      output: `上传失败: ${error.message}`
+    });
+    throw error;
+  }
 }
 
 async function mcpListSshFiles(args = {}) {
@@ -981,6 +1129,7 @@ async function mcpDownloadSshFile(args = {}) {
     throw new Error('remotePath 和 localPath 均不能为空');
   }
 
+  const startedAt = Date.now();
   notifyMcpUiAction({
     action: 'session-activated',
     toolName: 'ssh_download_file',
@@ -989,28 +1138,56 @@ async function mcpDownloadSshFile(args = {}) {
     summary: `MCP 下载文件：${remotePath}`
   });
 
-  const resolved = await resolveSshDownloadRequest(session.id, remotePath);
-  const downloadResult = await queueSshSessionDownload(
-    session.id,
-    {
-      downloadId: generateSshDownloadId(),
-      remotePath: resolved.remotePath,
-      localPath,
-      fileName: resolved.fileName
-    },
-    { waitForCompletion: true }
-  );
-
-  if (!downloadResult || !downloadResult.success) {
-    throw new Error(downloadResult?.error || '下载文件失败');
-  }
-
-  return {
-    sessionId: session.id,
-    title: session.title,
+  const logEntry = createMcpExecLog({
+    toolName: 'ssh_download_file',
+    kind: 'download',
+    title: `下载 ${path.posix.basename(remotePath)} -> ${localPath}`,
+    command: `SFTP GET ${remotePath} -> ${localPath}`,
     target: session.target,
-    ...downloadResult
-  };
+    sessionId: session.id,
+    output: `正在下载远程文件: ${remotePath}\n`
+  });
+
+  try {
+    const resolved = await resolveSshDownloadRequest(session.id, remotePath);
+    const downloadResult = await queueSshSessionDownload(
+      session.id,
+      {
+        downloadId: generateSshDownloadId(),
+        remotePath: resolved.remotePath,
+        localPath,
+        fileName: resolved.fileName,
+        source: 'mcp'
+      },
+      { waitForCompletion: true }
+    );
+
+    if (!downloadResult || !downloadResult.success) {
+      throw new Error(downloadResult?.error || '下载文件失败');
+    }
+
+    finishMcpExecLog(logEntry.id, {
+      status: 'success',
+      exitCode: 0,
+      durationMs: Date.now() - startedAt,
+      output: `远程文件: ${downloadResult.remotePath}\n保存位置: ${downloadResult.localPath}\n文件大小: ${downloadResult.totalBytes} bytes`
+    });
+
+    return {
+      sessionId: session.id,
+      title: session.title,
+      target: session.target,
+      ...downloadResult
+    };
+  } catch (error) {
+    finishMcpExecLog(logEntry.id, {
+      status: 'error',
+      exitCode: 1,
+      durationMs: Date.now() - startedAt,
+      output: `下载失败: ${error.message}`
+    });
+    throw error;
+  }
 }
 
 function getOrCreateMcpServerInstance() {
@@ -1849,6 +2026,7 @@ async function uploadLocalFileToSshSession(sessionId, uploadItem) {
 
     broadcastSshUploadEvent(sessionId, {
       uploadId,
+      source: uploadItem.source || 'ui',
       fileName,
       localPath,
       remotePath,
@@ -1873,6 +2051,7 @@ async function uploadLocalFileToSshSession(sessionId, uploadItem) {
     const errorMessage = `上传 ${fileName} 失败: ${error.message}`;
     broadcastSshUploadEvent(sessionId, {
       uploadId,
+      source: uploadItem.source || 'ui',
       fileName,
       localPath,
       remotePath,
@@ -1908,6 +2087,7 @@ function queueSshSessionUploads(sessionId, localPaths, options = {}) {
   const backupExisting = Boolean(options.backupExisting);
   const createDirs = options.createDirs !== false;
   const mode = options.mode;
+  const source = String(options.source || 'ui');
 
   const uploadItems = localPaths.map((localPath) => ({
     uploadId: generateSshUploadId(),
@@ -1918,7 +2098,8 @@ function queueSshSessionUploads(sessionId, localPaths, options = {}) {
     overwrite,
     backupExisting,
     createDirs,
-    mode
+    mode,
+    source
   }));
 
   uploadItems.forEach((item) => {
@@ -2049,6 +2230,7 @@ async function downloadRemoteFileFromSshSession(sessionId, downloadItem) {
     const message = 'SSH 会话不可用，无法下载文件';
     broadcastSshDownloadEvent(sessionId, {
       downloadId,
+      source: downloadItem.source || 'ui',
       fileName,
       remotePath,
       localPath,
@@ -2063,6 +2245,7 @@ async function downloadRemoteFileFromSshSession(sessionId, downloadItem) {
     const message = '下载参数不完整';
     broadcastSshDownloadEvent(sessionId, {
       downloadId,
+      source: downloadItem.source || 'ui',
       fileName,
       remotePath,
       localPath,
@@ -2096,6 +2279,7 @@ async function downloadRemoteFileFromSshSession(sessionId, downloadItem) {
 
     broadcastSshDownloadEvent(sessionId, {
       downloadId,
+      source: downloadItem.source || 'ui',
       fileName,
       remotePath,
       localPath,
@@ -2129,6 +2313,7 @@ async function downloadRemoteFileFromSshSession(sessionId, downloadItem) {
           await fs.promises.rename(tempLocalPath, localPath);
           broadcastSshDownloadEvent(sessionId, {
             downloadId,
+            source: downloadItem.source || 'ui',
             fileName,
             remotePath,
             localPath,
@@ -2211,6 +2396,7 @@ async function downloadRemoteFileFromSshSession(sessionId, downloadItem) {
 
     broadcastSshDownloadEvent(sessionId, {
       downloadId,
+      source: downloadItem.source || 'ui',
       fileName,
       remotePath,
       localPath,
@@ -3183,6 +3369,14 @@ async function execSshSessionCommand(sessionId, options = {}) {
           }
         }
 
+        if (typeof options.onOutputChunk === 'function') {
+          try {
+            options.onOutputChunk(text, isStderr);
+          } catch (cbErr) {
+            // ignore callback errors
+          }
+        }
+
         if (echoToTerminal) {
           const displayChunk = formatForXtermDisplay(text);
           appendSshSessionOutput(session, displayChunk);
@@ -3824,17 +4018,6 @@ app.whenReady().then(() => {
     broadcastSystemScreenLocked();
   });
 
-  const quickShortcutRegistered = globalShortcut.register('Alt+Space', () => {
-    if (quickWindow && !quickWindow.isDestroyed() && quickWindow.isVisible()) {
-      hideQuickWindow();
-      return;
-    }
-    showQuickWindow();
-  });
-  if (!quickShortcutRegistered) {
-    console.warn('全局快捷键 Alt+Space 注册失败');
-  }
-
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow();
@@ -4011,6 +4194,18 @@ ipcMain.handle('mcp-save-settings', async (event, nextSettings = {}) => {
       error: error.message
     };
   }
+});
+
+ipcMain.handle('mcp-get-exec-logs', async () => {
+  return {
+    success: true,
+    logs: mcpExecutionLogs.map(item => ({ ...item }))
+  };
+});
+
+ipcMain.handle('mcp-clear-exec-logs', async () => {
+  clearMcpExecLogs();
+  return { success: true };
 });
 
 // IPC 通信处理 - SSH 连接器

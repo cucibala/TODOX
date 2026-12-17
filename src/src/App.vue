@@ -18,11 +18,8 @@
 
     <!-- 主内容区 -->
     <main v-show="isAppReady" class="main-content">
-      <!-- 快捷输入模式（仅聊天输入区） -->
-      <ChatPage v-if="isQuickInputMode" />
-
       <!-- 首页 -->
-      <template v-else-if="currentPage === 'home'">
+      <template v-if="currentPage === 'home'">
         <!-- 侧边栏 -->
         <Sidebar :class="{ 'sidebar-collapsed': appStore.isSidebarCollapsed }" />
 
@@ -35,9 +32,6 @@
 
       <!-- 设置页面 -->
       <SettingsPage v-else-if="currentPage === 'settings'" />
-
-      <!-- 聊天页面 -->
-      <ChatPage v-else-if="currentPage === 'chat'" />
 
       <!-- 密码本页面 -->
       <KeepAlive>
@@ -111,7 +105,6 @@ import SubtaskSuggestionDialog from './components/SubtaskSuggestionDialog.vue'
 import AILoadingDialog from './components/AILoadingDialog.vue'
 import AISummaryDialog from './components/AISummaryDialog.vue'
 import SettingsPage from './pages/SettingsPage.vue'
-import ChatPage from './pages/ChatPage.vue'
 import DocumentPage from './pages/DocumentPage.vue'
 import ToolboxPage from './pages/ToolboxPage.vue'
 import SshConnectorPage from './pages/SshConnectorPage.vue'
@@ -119,7 +112,6 @@ import PasswordVaultPage from './pages/PasswordVaultPage.vue'
 import { useAppStore } from './stores/app'
 import { useTodoStore } from './stores/todo'
 import { useProjectStore } from './stores/project'
-import { useChatStore } from './stores/chat'
 import { useDocumentStore } from './stores/document'
 import { useOrgStore } from './stores/org'
 import { usePasswordVaultStore } from './stores/passwordVault'
@@ -127,7 +119,6 @@ import { usePasswordVaultStore } from './stores/passwordVault'
 const appStore = useAppStore()
 const todoStore = useTodoStore()
 const projectStore = useProjectStore()
-const chatStore = useChatStore()
 const documentStore = useDocumentStore()
 const orgStore = useOrgStore()
 const passwordVaultStore = usePasswordVaultStore()
@@ -156,8 +147,6 @@ onMounted(async () => {
     await Promise.all([
       projectStore.loadProjects(),
       todoStore.loadTodos(),
-      chatStore.loadConversations(),
-      chatStore.initAIClients(),
       documentStore.loadDocuments(),
       passwordVaultStore.loadPasswordVault()
     ])
@@ -198,19 +187,6 @@ onMounted(async () => {
     if (window.electronAPI && window.electronAPI.notifyRendererReady) {
       window.electronAPI.notifyRendererReady()
     }
-  }
-
-  if (window.electronAPI?.onQuickInputSent) {
-    window.electronAPI.onQuickInputSent(async () => {
-      await chatStore.loadConversations()
-      appStore.currentPage = 'chat'
-    })
-  }
-
-  if (window.electronAPI?.onOpenMainWindow) {
-    window.electronAPI.onOpenMainWindow(() => {
-      appStore.currentPage = 'chat'
-    })
   }
 })
 </script>

@@ -15,6 +15,13 @@
           <span class="ssh-mcp-dot"></span>
           <span>{{ mcpStatus.running ? `MCP :${mcpStatus.port}` : 'MCP 已停止' }}</span>
         </button>
+        <button
+          class="ssh-btn"
+          :class="{ primary: !isMcpPanelCollapsed }"
+          @click="toggleMcpExecPanel"
+        >
+          {{ isMcpPanelCollapsed ? `MCP 窗口 (${mcpExecLogs.length})` : '收起 MCP 窗口' }}
+        </button>
         <button class="ssh-btn" @click="toggleTheme">{{ themeMode === 'dark' ? '浅色' : '深色' }}</button>
         <button class="ssh-btn" @click="loadConnections">刷新</button>
         <button class="ssh-btn" @click="createCmdTab">新建 CMD</button>
@@ -27,7 +34,7 @@
       <span class="ssh-mcp-activity-text">{{ appStore.mcpLiveActivity.summary }}</span>
     </div>
 
-    <section class="ssh-layout">
+    <section class="ssh-layout" :class="{ 'mcp-panel-collapsed': isMcpPanelCollapsed }">
       <aside class="ssh-sidebar">
         <div class="ssh-sidebar-top">
           <div class="ssh-sidebar-headline">
@@ -371,6 +378,96 @@
           <span v-if="activeSession">{{ activeSession.target }}</span>
         </div>
       </main>
+
+      <aside
+        class="ssh-mcp-exec-panel"
+        :class="{ collapsed: isMcpPanelCollapsed }"
+      >
+        <button
+          v-if="isMcpPanelCollapsed"
+          class="ssh-mcp-rail-btn"
+          title="展开 MCP 命令与执行结果侧边窗"
+          @click="toggleMcpExecPanel"
+        >
+          <span class="ssh-mcp-rail-arrow">‹</span>
+          <span
+            class="ssh-mcp-rail-dot"
+            :data-active="hasRunningMcpExec ? 'true' : 'false'"
+          ></span>
+          <span class="ssh-mcp-rail-label">MCP 执行</span>
+          <span v-if="mcpExecLogs.length > 0" class="ssh-mcp-rail-count">{{ mcpExecLogs.length }}</span>
+        </button>
+
+        <template v-else>
+          <div class="ssh-mcp-exec-head">
+            <div class="ssh-mcp-exec-title-group">
+              <span class="ssh-mcp-exec-title">MCP 命令与结果</span>
+              <span class="ssh-mcp-exec-count">{{ mcpExecLogs.length }}</span>
+            </div>
+            <div class="ssh-mcp-exec-actions">
+              <button
+                class="ssh-btn mini"
+                :disabled="mcpExecLogs.length === 0"
+                @click="handleClearMcpExecLogs"
+              >
+                清空
+              </button>
+              <button
+                class="ssh-btn mini"
+                title="折叠侧边窗口"
+                @click="toggleMcpExecPanel"
+              >
+                收起 ›
+              </button>
+            </div>
+          </div>
+
+          <div v-if="mcpExecLogs.length === 0" class="ssh-mcp-exec-empty">
+            <div class="ssh-mcp-exec-empty-title">暂无 MCP 执行记录</div>
+            <div class="ssh-mcp-exec-empty-desc">
+              Agent 通过 MCP 执行的服务器命令与传输结果会独立显示在此侧边窗，不会干扰中间的交互终端。
+            </div>
+          </div>
+
+          <div v-else ref="mcpExecListRef" class="ssh-mcp-exec-list">
+            <div
+              v-for="item in mcpExecLogs"
+              :key="item.id"
+              class="ssh-mcp-exec-card"
+              :data-status="item.status"
+            >
+              <div class="ssh-mcp-card-top" @click="toggleMcpLogItemFold(item.id)">
+                <span class="ssh-mcp-card-status" :data-status="item.status">
+                  {{ getMcpLogStatusLabel(item) }}
+                </span>
+                <span class="ssh-mcp-card-target" :title="item.target">{{ item.target || 'SSH' }}</span>
+                <span v-if="item.durationMs !== null && item.durationMs !== undefined" class="ssh-mcp-card-duration">
+                  {{ formatMcpDuration(item.durationMs) }}
+                </span>
+                <span class="ssh-mcp-card-fold">{{ foldedMcpLogIds[item.id] ? '▸' : '▾' }}</span>
+              </div>
+
+              <div class="ssh-mcp-card-cmd-row">
+                <code class="ssh-mcp-card-cmd" :title="item.command || item.title">
+                  <span v-if="item.cwd" class="ssh-mcp-card-cwd">[{{ item.cwd }}] </span>$ {{ item.command || item.title }}
+                </code>
+                <button
+                  class="ssh-btn mini ssh-mcp-copy-btn"
+                  title="复制命令与执行结果"
+                  @click.stop="copyMcpExecItem(item)"
+                >
+                  复制
+                </button>
+              </div>
+
+              <pre
+                v-if="!foldedMcpLogIds[item.id]"
+                class="ssh-mcp-card-output"
+              >{{ item.output ? stripMcpOutputAnsi(item.output) : (item.status === 'running' ? '正在执行并等待返回...' : '(无输出内容)') }}</pre>
+            </div>
+          </div>
+        </template>
+      </aside>
     </section>
 
     <div
@@ -747,6 +844,12 @@ const mcpStatus = ref({
 })
 const uploadDirDraft = ref('')
 const uploadOverwrite = ref(localStorage.getItem('ssh-upload-overwrite') !== 'false')
+const mcpExecLogs = ref([])
+const isMcpPanelCollapsed = ref(localStorage.getItem('ssh-mcp-panel-collapsed') !== 'false')
+const foldedMcpLogIds = ref({})
+const mcpExecListRef = ref(null)
+let userManuallyCollapsedMcpPanel = false
+let mcpExecEventBound = false
 
 const sessionTabs = ref([])
 const activeSessionId = ref('')
@@ -857,6 +960,10 @@ const activeSession = computed(() => {
 
 const canUploadToActiveSession = computed(() => {
   return activeSession.value?.type === 'ssh' && activeSession.value?.status === 'connected'
+})
+
+const hasRunningMcpExec = computed(() => {
+  return mcpExecLogs.value.some(item => item.status === 'running')
 })
 
 const activeAutoUploadDir = computed(() => {
@@ -2586,7 +2693,7 @@ function applySessionEvent(payload) {
       scheduleUploadTaskCleanup(transferId, nextTask.status === 'completed' ? 4500 : 7000)
     }
 
-    if (payload.message && controller?.terminal && (nextTask.status === 'completed' || nextTask.status === 'error')) {
+    if (payload.source !== 'mcp' && payload.message && controller?.terminal && (nextTask.status === 'completed' || nextTask.status === 'error')) {
       controller.terminal.writeln(`\r\n[TodoX] ${payload.message}`)
     }
     return
@@ -3024,6 +3131,146 @@ function bindMcpStatusEvent() {
   })
 }
 
+function stripMcpOutputAnsi(text = '') {
+  return String(text || '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b[@-Z\\-_]/g, '')
+}
+
+function getMcpLogStatusLabel(item) {
+  if (!item) return '空闲'
+  if (item.status === 'running') return '执行中'
+  if (item.status === 'success') {
+    return item.exitCode !== null && item.exitCode !== undefined
+      ? `成功 (${item.exitCode})`
+      : '成功'
+  }
+  return item.exitCode !== null && item.exitCode !== undefined
+    ? `失败 (${item.exitCode})`
+    : '失败'
+}
+
+function formatMcpDuration(durationMs) {
+  const ms = Number(durationMs) || 0
+  if (ms < 1000) return `${ms}ms`
+  return `${(ms / 1000).toFixed(1)}s`
+}
+
+function scrollMcpExecListToBottom() {
+  nextTick(() => {
+    const container = mcpExecListRef.value
+    if (container) {
+      container.scrollTop = container.scrollHeight
+    }
+  })
+}
+
+async function toggleMcpExecPanel() {
+  isMcpPanelCollapsed.value = !isMcpPanelCollapsed.value
+  userManuallyCollapsedMcpPanel = isMcpPanelCollapsed.value
+  localStorage.setItem('ssh-mcp-panel-collapsed', isMcpPanelCollapsed.value ? 'true' : 'false')
+  await nextTick()
+  await fitActiveTerminal()
+  if (!isMcpPanelCollapsed.value) {
+    scrollMcpExecListToBottom()
+  }
+}
+
+function toggleMcpLogItemFold(logId) {
+  if (!logId) return
+  foldedMcpLogIds.value = {
+    ...foldedMcpLogIds.value,
+    [logId]: !foldedMcpLogIds.value[logId]
+  }
+}
+
+async function copyMcpExecItem(item) {
+  if (!item) return
+  const header = `${item.cwd ? `[${item.cwd}] ` : ''}$ ${item.command || item.title}`
+  const body = stripMcpOutputAnsi(item.output || '').trim()
+  const combined = body ? `${header}\n${body}` : header
+  try {
+    await writeClipboardText(combined)
+    appStore.toast('已复制命令与执行结果', 'success')
+  } catch (error) {
+    appStore.toast('复制失败', 'error')
+  }
+}
+
+async function loadMcpExecLogs() {
+  if (!electronAPI?.getMcpExecLogs) return
+  try {
+    const result = await electronAPI.getMcpExecLogs()
+    if (result?.success && Array.isArray(result.logs)) {
+      mcpExecLogs.value = result.logs
+      if (result.logs.length > 0) {
+        scrollMcpExecListToBottom()
+      }
+    }
+  } catch (error) {
+    console.error('加载 MCP 执行日志失败:', error)
+  }
+}
+
+async function handleClearMcpExecLogs() {
+  if (electronAPI?.clearMcpExecLogs) {
+    await electronAPI.clearMcpExecLogs()
+  }
+  mcpExecLogs.value = []
+  foldedMcpLogIds.value = {}
+}
+
+function bindMcpExecEvent() {
+  if (mcpExecEventBound || !electronAPI?.onMcpExecEvent) return
+  mcpExecEventBound = true
+
+  electronAPI.onMcpExecEvent(async (payload) => {
+    if (!payload) return
+
+    if (payload.type === 'clear') {
+      mcpExecLogs.value = []
+      foldedMcpLogIds.value = {}
+      return
+    }
+
+    if (payload.type === 'start' && payload.entry) {
+      const exists = mcpExecLogs.value.some(item => item.id === payload.entry.id)
+      if (!exists) {
+        mcpExecLogs.value = [...mcpExecLogs.value.slice(-99), { ...payload.entry }]
+      }
+      if (isMcpPanelCollapsed.value && !userManuallyCollapsedMcpPanel) {
+        isMcpPanelCollapsed.value = false
+        localStorage.setItem('ssh-mcp-panel-collapsed', 'false')
+        await nextTick()
+        await fitActiveTerminal()
+      }
+      scrollMcpExecListToBottom()
+      return
+    }
+
+    if (payload.type === 'output' && payload.id) {
+      const target = mcpExecLogs.value.find(item => item.id === payload.id)
+      if (target) {
+        target.output = `${target.output || ''}${payload.chunk || ''}`
+        scrollMcpExecListToBottom()
+      }
+      return
+    }
+
+    if (payload.type === 'finish' && payload.id) {
+      const target = mcpExecLogs.value.find(item => item.id === payload.id)
+      if (target && payload.patch) {
+        if (payload.patch.status) target.status = payload.patch.status
+        if (payload.patch.exitCode !== undefined) target.exitCode = payload.patch.exitCode
+        if (payload.patch.durationMs !== undefined) target.durationMs = payload.patch.durationMs
+        if (payload.patch.output !== undefined) target.output = payload.patch.output
+        scrollMcpExecListToBottom()
+      }
+    }
+  })
+}
+
 async function openMcpDialog() {
   await loadMcpStatus()
   showMcpDialog.value = true
@@ -3272,10 +3519,12 @@ onMounted(async () => {
 
   bindSshSessionEvent()
   bindMcpStatusEvent()
+  bindMcpExecEvent()
   await Promise.all([
     loadGroupSettings(),
     loadConnections(),
-    loadMcpStatus()
+    loadMcpStatus(),
+    loadMcpExecLogs()
   ])
   await syncActiveSessionsFromMain()
   if (appStore.lastMcpUiEvent?.seq) {
@@ -3368,7 +3617,8 @@ onBeforeUnmount(async () => {
 
 .ssh-header,
 .ssh-sidebar,
-.ssh-workspace {
+.ssh-workspace,
+.ssh-mcp-exec-panel {
   border: 1px solid var(--ssh-border);
   border-radius: 14px;
   background: var(--ssh-surface);
@@ -3408,11 +3658,15 @@ onBeforeUnmount(async () => {
 
 .ssh-layout {
   display: grid;
-  grid-template-columns: 320px minmax(0, 1fr);
+  grid-template-columns: 290px minmax(0, 1fr) 350px;
   gap: 12px;
   height: calc(100vh - 150px);
   min-height: calc(100vh - 150px);
   overflow: hidden;
+}
+
+.ssh-layout.mcp-panel-collapsed {
+  grid-template-columns: 310px minmax(0, 1fr) 42px;
 }
 
 .ssh-sidebar {
@@ -4418,8 +4672,9 @@ onBeforeUnmount(async () => {
   box-shadow: none;
 }
 
-@media (max-width: 1200px) {
-  .ssh-layout {
+@media (max-width: 960px) {
+  .ssh-layout,
+  .ssh-layout.mcp-panel-collapsed {
     grid-template-columns: 1fr;
     height: auto;
     min-height: 0;
@@ -4719,5 +4974,276 @@ onBeforeUnmount(async () => {
   font-family: Consolas, "Courier New", monospace;
   overflow-x: auto;
   white-space: pre;
+}
+
+.ssh-mcp-exec-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  padding: 12px;
+  box-sizing: border-box;
+}
+
+.ssh-mcp-exec-panel.collapsed {
+  padding: 6px 4px;
+  align-items: center;
+}
+
+.ssh-mcp-rail-btn {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
+  padding: 10px 0;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ssh-text-main);
+  cursor: pointer;
+}
+
+.ssh-mcp-rail-btn:hover {
+  background: var(--ssh-item-bg);
+}
+
+.ssh-mcp-rail-arrow {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--ssh-accent);
+}
+
+.ssh-mcp-rail-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #64748b;
+}
+
+.ssh-mcp-rail-dot[data-active='true'] {
+  background: #22c55e;
+}
+
+.ssh-mcp-rail-label {
+  writing-mode: vertical-rl;
+  letter-spacing: 2px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ssh-text-muted);
+}
+
+.ssh-mcp-rail-count {
+  min-width: 22px;
+  padding: 2px 5px;
+  border-radius: 8px;
+  border: 1px solid var(--ssh-border-soft);
+  background: var(--ssh-input-bg);
+  color: var(--ssh-text-strong);
+  font-size: 11px;
+  font-weight: 600;
+  text-align: center;
+  box-sizing: border-box;
+}
+
+.ssh-mcp-exec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--ssh-border-soft);
+  flex-shrink: 0;
+}
+
+.ssh-mcp-exec-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ssh-mcp-exec-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ssh-text-strong);
+  white-space: nowrap;
+}
+
+.ssh-mcp-exec-count {
+  padding: 1px 7px;
+  border-radius: 8px;
+  border: 1px solid var(--ssh-border-soft);
+  background: var(--ssh-input-bg);
+  color: var(--ssh-accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ssh-mcp-exec-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ssh-mcp-exec-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 20px 14px;
+  border-radius: 10px;
+  border: 1px dashed var(--ssh-border-soft);
+  background: var(--ssh-item-bg);
+}
+
+.ssh-mcp-exec-empty-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ssh-text-strong);
+  margin-bottom: 6px;
+}
+
+.ssh-mcp-exec-empty-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ssh-text-muted);
+}
+
+.ssh-mcp-exec-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 2px;
+}
+
+.ssh-mcp-exec-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--ssh-border-soft);
+  background: var(--ssh-item-bg);
+  flex-shrink: 0;
+}
+
+.ssh-mcp-exec-card[data-status='running'] {
+  border-color: var(--ssh-input-focus);
+}
+
+.ssh-mcp-exec-card[data-status='error'] {
+  border-color: var(--ssh-danger);
+}
+
+.ssh-mcp-card-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.ssh-mcp-card-status {
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #334155;
+  color: #f8fafc;
+  flex-shrink: 0;
+}
+
+.ssh-mcp-card-status[data-status='running'] {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.ssh-mcp-card-status[data-status='success'] {
+  background: #16a34a;
+  color: #ffffff;
+}
+
+.ssh-mcp-card-status[data-status='error'] {
+  background: #dc2626;
+  color: #ffffff;
+}
+
+.ssh-mcp-card-target {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  font-family: Consolas, "Courier New", monospace;
+  color: var(--ssh-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ssh-mcp-card-duration {
+  font-size: 11px;
+  color: var(--ssh-text-soft);
+  flex-shrink: 0;
+}
+
+.ssh-mcp-card-fold {
+  font-size: 12px;
+  color: var(--ssh-text-muted);
+  flex-shrink: 0;
+}
+
+.ssh-mcp-card-cmd-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ssh-mcp-card-cmd {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ssh-border-soft);
+  background: var(--ssh-input-bg);
+  color: var(--ssh-accent-strong);
+  font-size: 12px;
+  font-family: Consolas, "Courier New", monospace;
+  word-break: break-all;
+  line-height: 1.45;
+}
+
+.ssh-mcp-card-cwd {
+  color: var(--ssh-text-muted);
+}
+
+.ssh-mcp-copy-btn {
+  flex-shrink: 0;
+}
+
+.ssh-mcp-card-output {
+  margin: 0;
+  max-height: 240px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--ssh-border-soft);
+  background: var(--ssh-terminal-bg);
+  color: var(--ssh-text-main);
+  font-size: 12px;
+  line-height: 1.45;
+  font-family: Consolas, "Courier New", monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 </style>

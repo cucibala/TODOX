@@ -85,8 +85,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   startMcpServer: (options) => ipcRenderer.invoke('mcp-start', options),
   stopMcpServer: () => ipcRenderer.invoke('mcp-stop'),
   saveMcpSettings: (settings) => ipcRenderer.invoke('mcp-save-settings', settings),
+  getMcpExecLogs: () => ipcRenderer.invoke('mcp-get-exec-logs'),
+  clearMcpExecLogs: () => ipcRenderer.invoke('mcp-clear-exec-logs'),
   onMcpStatusChanged: (callback) => ipcRenderer.on('mcp-status-changed', (event, status) => callback(status)),
   onMcpUiEvent: (callback) => ipcRenderer.on('mcp-ui-event', (event, payload) => callback(payload)),
+  onMcpExecEvent: (callback) => ipcRenderer.on('mcp-exec-event', (event, payload) => callback(payload)),
   
   // 密码管理
   setPassword: (password) => ipcRenderer.invoke('set-password', password),

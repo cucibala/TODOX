@@ -201,7 +201,7 @@ function buildToolDefinitions() {
     },
     {
       name: 'ssh_exec_command',
-      description: '在目标 SSH 服务器上自动执行命令，实时将命令和输出流回显到 TodoX 终端界面，并返回准确的 stdout、stderr 和 exitCode。适合部署升级、备份替换、服务重启、状态与日志检查等自动化操作。',
+      description: '在目标 SSH 服务器上自动执行命令，实时将命令和输出流显示在 TodoX 右侧独立的 MCP 命令与结果侧边窗（不干扰主交互终端），并返回准确的 stdout、stderr 和 exitCode。适合部署升级、备份替换、服务重启、状态与日志检查等自动化操作。',
       inputSchema: {
         type: 'object',
         properties: {
