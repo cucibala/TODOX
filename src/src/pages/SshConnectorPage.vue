@@ -15,13 +15,6 @@
           <span class="ssh-mcp-dot"></span>
           <span>{{ mcpStatus.running ? `MCP :${mcpStatus.port}` : 'MCP 已停止' }}</span>
         </button>
-        <button
-          class="ssh-btn"
-          :class="{ primary: !isMcpPanelCollapsed }"
-          @click="toggleMcpExecPanel"
-        >
-          {{ isMcpPanelCollapsed ? `MCP 窗口 (${mcpExecLogs.length})` : '收起 MCP 窗口' }}
-        </button>
         <button class="ssh-btn" @click="toggleTheme">{{ themeMode === 'dark' ? '浅色' : '深色' }}</button>
         <button class="ssh-btn" @click="loadConnections">刷新</button>
         <button class="ssh-btn" @click="createCmdTab">新建 CMD</button>
@@ -29,12 +22,11 @@
       </div>
     </header>
 
-    <div v-if="appStore.mcpLiveActivity" class="ssh-mcp-activity-bar">
-      <span class="ssh-mcp-activity-tag">MCP 驱动中</span>
-      <span class="ssh-mcp-activity-text">{{ appStore.mcpLiveActivity.summary }}</span>
-    </div>
-
-    <section class="ssh-layout" :class="{ 'mcp-panel-collapsed': isMcpPanelCollapsed }">
+    <section
+      class="ssh-layout"
+      :class="{ 'mcp-panel-collapsed': isMcpPanelCollapsed }"
+      :style="!isMcpPanelCollapsed ? { '--ssh-mcp-panel-width': `${mcpPanelWidth}px` } : undefined"
+    >
       <aside class="ssh-sidebar">
         <div class="ssh-sidebar-top">
           <div class="ssh-sidebar-headline">
@@ -399,6 +391,11 @@
         </button>
 
         <template v-else>
+          <div
+            class="ssh-mcp-resize-handle"
+            title="左右拖动调整侧边窗宽度"
+            @pointerdown="startMcpPanelResize"
+          ></div>
           <div class="ssh-mcp-exec-head">
             <div class="ssh-mcp-exec-title-group">
               <span class="ssh-mcp-exec-title">MCP 命令与结果</span>
@@ -420,6 +417,11 @@
                 收起 ›
               </button>
             </div>
+          </div>
+
+          <div v-if="appStore.mcpLiveActivity" class="ssh-mcp-inline-activity">
+            <span class="ssh-mcp-activity-tag">进行中</span>
+            <span class="ssh-mcp-activity-text" :title="appStore.mcpLiveActivity.summary">{{ appStore.mcpLiveActivity.summary }}</span>
           </div>
 
           <div v-if="mcpExecLogs.length === 0" class="ssh-mcp-exec-empty">
@@ -846,10 +848,12 @@ const uploadDirDraft = ref('')
 const uploadOverwrite = ref(localStorage.getItem('ssh-upload-overwrite') !== 'false')
 const mcpExecLogs = ref([])
 const isMcpPanelCollapsed = ref(localStorage.getItem('ssh-mcp-panel-collapsed') !== 'false')
+const mcpPanelWidth = ref(Math.min(780, Math.max(380, Number(localStorage.getItem('ssh-mcp-panel-width')) || 480)))
 const foldedMcpLogIds = ref({})
 const mcpExecListRef = ref(null)
 let userManuallyCollapsedMcpPanel = false
 let mcpExecEventBound = false
+let activeMcpResizeCleanup = null
 
 const sessionTabs = ref([])
 const activeSessionId = ref('')
@@ -3177,6 +3181,40 @@ async function toggleMcpExecPanel() {
   }
 }
 
+function startMcpPanelResize(event) {
+  if (isMcpPanelCollapsed.value) return
+  event.preventDefault()
+  const startX = event.clientX
+  const startWidth = mcpPanelWidth.value
+
+  const handleMove = (moveEvent) => {
+    const delta = startX - moveEvent.clientX
+    const maxAllowed = Math.min(780, Math.max(420, window.innerWidth - 520))
+    const nextWidth = Math.round(Math.min(maxAllowed, Math.max(380, startWidth + delta)))
+    mcpPanelWidth.value = nextWidth
+  }
+
+  const handleUp = () => {
+    window.removeEventListener('pointermove', handleMove)
+    window.removeEventListener('pointerup', handleUp)
+    window.removeEventListener('pointercancel', handleUp)
+    activeMcpResizeCleanup = null
+    localStorage.setItem('ssh-mcp-panel-width', String(mcpPanelWidth.value))
+    nextTick(() => {
+      fitActiveTerminal()
+    })
+  }
+
+  if (activeMcpResizeCleanup) {
+    activeMcpResizeCleanup()
+  }
+  activeMcpResizeCleanup = handleUp
+
+  window.addEventListener('pointermove', handleMove)
+  window.addEventListener('pointerup', handleUp)
+  window.addEventListener('pointercancel', handleUp)
+}
+
 function toggleMcpLogItemFold(logId) {
   if (!logId) return
   foldedMcpLogIds.value = {
@@ -3479,7 +3517,6 @@ async function handleMcpUiEvent(eventPayload) {
     uploadDirDraft.value = activeSession.value?.customUploadDir || ''
     await nextTick()
     await fitActiveTerminal()
-    focusActiveTerminal()
     return
   }
 
@@ -3536,6 +3573,9 @@ onBeforeUnmount(async () => {
   window.removeEventListener('pointerup', resetOverlayCloseState)
   window.removeEventListener('pointercancel', resetOverlayCloseState)
   window.removeEventListener('blur', resetOverlayCloseState)
+  if (activeMcpResizeCleanup) {
+    activeMcpResizeCleanup()
+  }
   try { resizeObserver?.disconnect() } catch (error) {}
   uploadCleanupTimers.forEach((timer) => clearTimeout(timer))
   uploadCleanupTimers.clear()
@@ -3552,12 +3592,15 @@ onBeforeUnmount(async () => {
 <style scoped>
 .ssh-page {
   width: 100%;
-  min-height: 100%;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   padding: 14px 16px 18px;
   box-sizing: border-box;
   background: var(--ssh-page-bg);
   color: var(--ssh-text-main);
-  overflow-y: auto;
+  overflow: hidden;
   --ssh-page-bg: linear-gradient(180deg, #060910 0%, #0a101a 100%);
   --ssh-surface: rgba(9, 14, 24, 0.98);
   --ssh-border: rgba(60, 88, 132, 0.7);
@@ -3631,6 +3674,7 @@ onBeforeUnmount(async () => {
   gap: 12px;
   padding: 14px 16px;
   margin-bottom: 12px;
+  flex-shrink: 0;
 }
 
 .ssh-header h1 {
@@ -3657,11 +3701,12 @@ onBeforeUnmount(async () => {
 }
 
 .ssh-layout {
+  flex: 1;
   display: grid;
-  grid-template-columns: 290px minmax(0, 1fr) 350px;
+  grid-template-columns: 280px minmax(0, 1fr) var(--ssh-mcp-panel-width, 480px);
   gap: 12px;
-  height: calc(100vh - 150px);
-  min-height: calc(100vh - 150px);
+  height: auto;
+  min-height: 0;
   overflow: hidden;
 }
 
@@ -4673,8 +4718,15 @@ onBeforeUnmount(async () => {
 }
 
 @media (max-width: 960px) {
+  .ssh-page {
+    height: auto;
+    min-height: 100%;
+    overflow-y: auto;
+  }
+
   .ssh-layout,
   .ssh-layout.mcp-panel-collapsed {
+    flex: none;
     grid-template-columns: 1fr;
     height: auto;
     min-height: 0;
@@ -4977,13 +5029,40 @@ onBeforeUnmount(async () => {
 }
 
 .ssh-mcp-exec-panel {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
   min-height: 0;
   overflow: hidden;
-  padding: 12px;
+  padding: 12px 12px 12px 14px;
   box-sizing: border-box;
+}
+
+.ssh-mcp-resize-handle {
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  left: 0;
+  width: 6px;
+  cursor: col-resize;
+  border-radius: 4px;
+}
+
+.ssh-mcp-resize-handle:hover {
+  background: var(--ssh-input-focus);
+}
+
+.ssh-mcp-inline-activity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--ssh-border-soft);
+  background: var(--ssh-item-bg);
+  flex-shrink: 0;
 }
 
 .ssh-mcp-exec-panel.collapsed {
@@ -5233,7 +5312,7 @@ onBeforeUnmount(async () => {
 
 .ssh-mcp-card-output {
   margin: 0;
-  max-height: 240px;
+  max-height: 360px;
   overflow: auto;
   padding: 8px 10px;
   border-radius: 8px;

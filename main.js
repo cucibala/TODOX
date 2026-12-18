@@ -341,21 +341,7 @@ function broadcastMcpStatus(statusPayload) {
 }
 
 function notifyMcpUiAction(payload = {}) {
-  try {
-    hideQuickWindow();
-  } catch (e) {}
-
   if (mainWindow && !mainWindow.isDestroyed()) {
-    if (mainWindow.isMinimized()) {
-      mainWindow.restore();
-    }
-    if (!mainWindow.isVisible()) {
-      if (typeof mainWindow.showInactive === 'function') {
-        mainWindow.showInactive();
-      } else {
-        mainWindow.show();
-      }
-    }
     mainWindow.webContents.send('mcp-ui-event', {
       timestamp: Date.now(),
       page: 'ssh',
