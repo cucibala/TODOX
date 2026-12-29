@@ -64,6 +64,17 @@
         </button>
         <button
           class="titlebar-nav-btn"
+          :class="{ active: currentPage === 'bastion' }"
+          @click="goToBastion"
+          title="堡垒机 (GateShell)"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 2l7 4v6c0 5-3.5 8.5-7 10-3.5-1.5-7-5-7-10V6l7-4z"></path>
+            <path d="M9 12l2 2 4-4"></path>
+          </svg>
+        </button>
+        <button
+          class="titlebar-nav-btn"
           :class="{ active: currentPage === 'tools' }"
           @click="goToTools"
           title="工具箱"
@@ -142,6 +153,11 @@ function goToPasswordVault() {
 // 导航到 SSH 连接器
 function goToSsh() {
   appStore.currentPage = 'ssh'
+}
+
+// 导航到堡垒机 (GateShell)
+function goToBastion() {
+  appStore.currentPage = 'bastion'
 }
 
 // 导航到工具箱

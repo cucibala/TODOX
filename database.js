@@ -215,6 +215,7 @@ class TodoXDatabase {
         asset_name TEXT,
         totp_secret TEXT,
         totp_config TEXT,
+        asset_username TEXT,
         asset_password TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
@@ -319,6 +320,7 @@ class TodoXDatabase {
       ['asset_name', 'ALTER TABLE ssh_connections ADD COLUMN asset_name TEXT;'],
       ['totp_secret', 'ALTER TABLE ssh_connections ADD COLUMN totp_secret TEXT;'],
       ['totp_config', 'ALTER TABLE ssh_connections ADD COLUMN totp_config TEXT;'],
+      ['asset_username', 'ALTER TABLE ssh_connections ADD COLUMN asset_username TEXT;'],
       ['asset_password', 'ALTER TABLE ssh_connections ADD COLUMN asset_password TEXT;']
     ];
 
@@ -1454,6 +1456,7 @@ class TodoXDatabase {
       assetName: connection.asset_name || '',
       totpSecret: connection.totp_secret || '',
       totpConfig: connection.totp_config || '',
+      assetUsername: connection.asset_username || '',
       assetPassword: connection.asset_password || '',
       createdAt: connection.created_at,
       updatedAt: connection.updated_at,
@@ -1489,6 +1492,7 @@ class TodoXDatabase {
       assetName: connection.asset_name || '',
       totpSecret: connection.totp_secret || '',
       totpConfig: connection.totp_config || '',
+      assetUsername: connection.asset_username || '',
       assetPassword: connection.asset_password || '',
       createdAt: connection.created_at,
       updatedAt: connection.updated_at,
@@ -1504,10 +1508,10 @@ class TodoXDatabase {
     const stmt = this.db.prepare(`
       INSERT INTO ssh_connections (
         id, name, host, port, username, proxy_type, proxy_host, proxy_port, proxy_username, private_key_path, password,
-        remote_command, note, connection_type, bastion_type, bastion_id, asset_name, totp_secret, totp_config, asset_password,
+        remote_command, note, connection_type, bastion_type, bastion_id, asset_name, totp_secret, totp_config, asset_username, asset_password,
         created_at, updated_at, last_connected_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const totpConfigRaw = connection.totpConfig !== undefined ? connection.totpConfig : connection.totp_config;
@@ -1535,6 +1539,7 @@ class TodoXDatabase {
       connection.assetName || connection.asset_name || null,
       connection.totpSecret || connection.totp_secret || null,
       serializedTotpConfig,
+      connection.assetUsername || connection.asset_username || null,
       connection.assetPassword || connection.asset_password || null,
       createdAt,
       new Date().toISOString(),
@@ -1625,6 +1630,10 @@ class TodoXDatabase {
       const rawCfg = updates.totpConfig !== undefined ? updates.totpConfig : updates.totp_config;
       fields.push('totp_config = ?');
       values.push(rawCfg && typeof rawCfg === 'object' ? JSON.stringify(rawCfg) : (rawCfg ? String(rawCfg) : null));
+    }
+    if (updates.assetUsername !== undefined || updates.asset_username !== undefined) {
+      fields.push('asset_username = ?');
+      values.push(updates.assetUsername || updates.asset_username || null);
     }
     if (updates.assetPassword !== undefined || updates.asset_password !== undefined) {
       fields.push('asset_password = ?');

@@ -1,6 +1,8 @@
 const { app, BrowserWindow, clipboard, ipcMain, dialog, Tray, Menu, nativeImage, protocol, shell, globalShortcut, screen, powerMonitor } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
+const zlib = require('zlib');
 const http = require('http');
 const os = require('os');
 const { spawn } = require('child_process');
@@ -462,6 +464,7 @@ function sanitizeSshConnectionForMcp(connection, groupName = '') {
     username: connection.username,
     hasPassword: Boolean(connection.password),
     hasTotpSecret: Boolean(connection.totpSecret),
+    assetUsername: connection.assetUsername || '',
     hasAssetPassword: Boolean(connection.assetPassword),
     hasPrivateKey: Boolean(connection.privateKeyPath),
     privateKeyPath: connection.privateKeyPath || '',
@@ -605,6 +608,7 @@ async function mcpSaveSshConnection(args = {}) {
     id: existing ? existing.id : (targetId || `ssh_conn_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`),
     password: args.password !== undefined ? args.password : (existing?.password || ''),
     totpSecret: args.totpSecret !== undefined ? args.totpSecret : (existing?.totpSecret || ''),
+    assetUsername: args.assetUsername !== undefined ? args.assetUsername : (existing?.assetUsername || ''),
     assetPassword: args.assetPassword !== undefined ? args.assetPassword : (existing?.assetPassword || '')
   });
 
@@ -765,6 +769,7 @@ async function mcpConnectSshSession(args = {}) {
       }
 
       notifyMcpUiAction({
+        page: 'bastion',
         action: 'session-activated',
         toolName: 'ssh_connect',
         sessionId: reusableBastion.id,
@@ -833,6 +838,7 @@ async function mcpConnectSshSession(args = {}) {
   const liveSession = sshSessions.get(created.sessionId);
 
   notifyMcpUiAction({
+    page: resolvedBastion.isBastion ? 'bastion' : 'ssh',
     action: 'session-opened',
     toolName: 'ssh_connect',
     sessionId: created.sessionId,
@@ -1058,6 +1064,7 @@ async function mcpTerminalInput(args = {}) {
   const waitMs = Math.min(Math.max(Number(args.waitMs) || 1000, 100), 15000);
 
   notifyMcpUiAction({
+    page: session.isBastion ? 'bastion' : 'ssh',
     action: 'session-activated',
     toolName: 'ssh_terminal_input',
     sessionId: session.id,
@@ -1112,6 +1119,7 @@ async function mcpSwitchBastionAsset(args = {}) {
   if (args.returnToMenu) {
     const result = returnBastionSessionToMenu(session.id);
     notifyMcpUiAction({
+      page: 'bastion',
       action: 'session-activated',
       toolName: 'ssh_bastion_switch_asset',
       sessionId: session.id,
@@ -1150,6 +1158,7 @@ async function mcpSwitchBastionAsset(args = {}) {
     autoExitCurrent: args.autoExitCurrent !== false
   });
   notifyMcpUiAction({
+    page: 'bastion',
     action: 'session-activated',
     toolName: 'ssh_bastion_switch_asset',
     sessionId: session.id,
@@ -1174,6 +1183,7 @@ async function mcpTerminalRead(args = {}) {
   const maxLines = Math.min(Math.max(Number.parseInt(args.maxLines, 10) || 80, 5), 500);
 
   notifyMcpUiAction({
+    page: session.isBastion ? 'bastion' : 'ssh',
     action: 'session-activated',
     toolName: 'ssh_terminal_read',
     sessionId: session.id,
@@ -1216,7 +1226,8 @@ async function mcpUploadSshFile(args = {}) {
     toolName: 'ssh_upload_file',
     sessionId: session.id,
     selectedConnectionId: session.connectionId || '',
-    summary: `MCP 上传文件：${path.basename(localPath)} -> ${remotePath || '当前目录'}`
+    summary: `MCP 上传文件：${path.basename(localPath)} -> ${remotePath || '当前目录'}`,
+    page: session.isBastion ? 'bastion' : 'ssh'
   });
 
   const logEntry = createMcpExecLog({
@@ -1231,7 +1242,7 @@ async function mcpUploadSshFile(args = {}) {
   });
 
   try {
-    const uploadBatch = await queueSshSessionUploads(session.id, [localPath], {
+    const uploadBatch = await (session.isBastion ? queueBastionSessionUploads : queueSshSessionUploads)(session.id, [localPath], {
       remotePath,
       overwrite,
       backupExisting,
@@ -1476,6 +1487,9 @@ function normalizeSshConnectionPayload(connection = {}, options = {}) {
   const totpConfig = normalizeTotpConfig(
     connection.totpConfig !== undefined ? connection.totpConfig : connection.totp_config
   );
+  const assetUsername = connection.assetUsername !== undefined && connection.assetUsername !== null
+    ? String(connection.assetUsername).trim()
+    : String(connection.asset_username ?? '').trim();
   const assetPassword = connection.assetPassword !== undefined && connection.assetPassword !== null
     ? String(connection.assetPassword)
     : (connection.asset_password !== undefined && connection.asset_password !== null ? String(connection.asset_password) : '');
@@ -1503,6 +1517,7 @@ function normalizeSshConnectionPayload(connection = {}, options = {}) {
     assetName,
     totpSecret,
     totpConfig,
+    assetUsername,
     assetPassword
   };
 
@@ -1569,7 +1584,13 @@ function buildNativeSshArgs(connection) {
     args.push(
       '-o', 'StrictHostKeyChecking=accept-new',
       '-o', 'PreferredAuthentications=password,keyboard-interactive',
-      '-o', 'PubkeyAuthentication=no'
+      '-o', 'PubkeyAuthentication=no',
+      '-o', 'TCPKeepAlive=yes'
+    );
+  } else {
+    args.push(
+      '-o', 'ServerAliveInterval=30',
+      '-o', 'ServerAliveCountMax=3'
     );
   }
 
@@ -1717,6 +1738,8 @@ function createMfaChallenge(sessionId, payload = {}) {
       prompt,
       title,
       mode: payload.mode || 'ssh2',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + timeoutMs,
       timer,
       resolve,
       reject
@@ -1770,6 +1793,24 @@ function submitMfaChallenge(challengeId, code = '', options = {}) {
   return { success: true };
 }
 
+function getPendingMfaForSession(sessionId) {
+  const id = String(sessionId || '');
+  if (!id) return null;
+  for (const entry of pendingMfaChallenges.values()) {
+    if (entry.sessionId === id) {
+      return {
+        challengeId: entry.challengeId,
+        sessionId: entry.sessionId,
+        kind: entry.kind,
+        prompt: entry.prompt,
+        title: entry.title,
+        expiresAt: entry.expiresAt || (Date.now() + 120000)
+      };
+    }
+  }
+  return null;
+}
+
 function cancelMfaChallengesForSession(sessionId, reason = 'closed') {
   for (const [challengeId, entry] of pendingMfaChallenges.entries()) {
     if (entry.sessionId !== sessionId) continue;
@@ -1795,6 +1836,7 @@ function finalizeSshSession(sessionId, payload = {}) {
 
   session.closed = true;
   sshSessions.delete(sessionId);
+  stopBastionKeepaliveTimer(session);
   cancelMfaChallengesForSession(sessionId, 'closed');
 
   try {
@@ -1829,6 +1871,7 @@ function finalizeCmdSession(sessionId, payload = {}) {
 
   session.closed = true;
   cmdSessions.delete(sessionId);
+  stopBastionKeepaliveTimer(session);
   cancelMfaChallengesForSession(sessionId, 'closed');
 
   try {
@@ -3240,6 +3283,13 @@ function attachBastionAutomatorToSession(session, bastion, initialAsset, mode) {
       }
       if (snapshot.state === 'gateshell-menu') {
         cancelMfaChallengesForSession(session.id, 'gateshell-ready');
+        if (session.keepalive?.enabled && !session.keepalive.timer) {
+          configureBastionKeepalive(session.id, {
+            enabled: true,
+            intervalSec: session.keepalive.intervalSec || 180,
+            silent: false
+          });
+        }
       }
       if (snapshot.state === 'waiting-sms' && typeof session.notifyWaitingSms === 'function') {
         session.notifyWaitingSms();
@@ -3263,11 +3313,710 @@ function attachBastionAutomatorToSession(session, bastion, initialAsset, mode) {
   session.bastionState = automator.state;
   session.currentAsset = null;
   session.bastionAutomator = automator;
+  session.bastionConnectedAt = Date.now();
+  session.lastCols = session.lastCols || 120;
+  session.lastRows = session.lastRows || 32;
+  session.keepalive = {
+    enabled: true,
+    intervalSec: 60,
+    timer: null,
+    count: 0,
+    lastAt: '',
+    lastStatus: '',
+    logs: []
+  };
   session.bastionSecrets = {
     totpSecret: bastion.totpSecret || '',
     totpConfig: bastion.totpConfig || {}
   };
   return automator;
+}
+
+const BASTION_KEEPALIVE_MAX_LOGS = 120;
+
+function getBastionKeepaliveSnapshot(session) {
+  const ka = session?.keepalive;
+  if (!ka) {
+    return {
+      enabled: false,
+      intervalSec: 180,
+      count: 0,
+      lastAt: '',
+      lastStatus: '',
+      logs: []
+    };
+  }
+  return {
+    enabled: Boolean(ka.enabled),
+    intervalSec: Number(ka.intervalSec) || 180,
+    count: Number(ka.count) || 0,
+    lastAt: ka.lastAt || '',
+    lastStatus: ka.lastStatus || '',
+    logs: Array.isArray(ka.logs) ? ka.logs.slice(-BASTION_KEEPALIVE_MAX_LOGS) : []
+  };
+}
+
+function appendBastionKeepaliveLog(session, entry = {}) {
+  if (!session || !session.keepalive) return null;
+  const record = {
+    id: `ka_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    sessionId: session.id,
+    timestamp: new Date().toISOString(),
+    source: entry.source || 'auto',
+    status: entry.status || 'ok',
+    method: entry.method || '',
+    location: entry.location || (session.currentAsset?.name ? `资产: ${session.currentAsset.name}` : (session.bastionState === 'gateshell-menu' ? 'GateShell 菜单' : (session.bastionState || '堡垒机'))),
+    detail: entry.detail || ''
+  };
+  session.keepalive.logs.push(record);
+  if (session.keepalive.logs.length > BASTION_KEEPALIVE_MAX_LOGS) {
+    session.keepalive.logs = session.keepalive.logs.slice(-BASTION_KEEPALIVE_MAX_LOGS);
+  }
+  if (record.status === 'ok') {
+    session.keepalive.count += 1;
+  }
+  session.keepalive.lastAt = record.timestamp;
+  session.keepalive.lastStatus = record.status;
+
+  broadcastSshSessionEvent({
+    type: 'keepalive-log',
+    sessionId: session.id,
+    connectionId: session.connectionId || '',
+    bastionConnectionId: session.bastionConnectionId || '',
+    record,
+    keepalive: {
+      enabled: Boolean(session.keepalive.enabled),
+      intervalSec: session.keepalive.intervalSec,
+      count: session.keepalive.count,
+      lastAt: session.keepalive.lastAt,
+      lastStatus: session.keepalive.lastStatus
+    }
+  });
+
+  return record;
+}
+
+function stopBastionKeepaliveTimer(session) {
+  if (!session?.keepalive) return;
+  if (session.keepalive.timer) {
+    clearInterval(session.keepalive.timer);
+    session.keepalive.timer = null;
+  }
+}
+
+function triggerBastionKeepalive(sessionId, source = 'auto') {
+  const session = findLiveSessionById(sessionId);
+  if (!session || session.closed || !session.isBastion) {
+    throw new Error('堡垒机会话不可用');
+  }
+
+  if (session.uploading) {
+    return appendBastionKeepaliveLog(session, {
+      source,
+      status: 'skipped',
+      method: '文件上传中跳过',
+      detail: '当前正在通过终端通道上传文件，已暂缓本次保活'
+    });
+  }
+
+  const state = session.bastionState || '';
+  if (state === 'authenticating' || state === 'waiting-sms' || state === 'switching-asset') {
+    return appendBastionKeepaliveLog(session, {
+      source,
+      status: 'skipped',
+      method: '等待阶段跳过',
+      detail: state === 'waiting-sms'
+        ? '当前正在等待输入短信验证码，已跳过本次保活'
+        : '当前正在认证或切换资产中，已跳过本次保活'
+    });
+  }
+
+  const cols = Math.max(20, Number(session.lastCols) || 120);
+  const rows = Math.max(8, Number(session.lastRows) || 32);
+
+  try {
+    if (session.stream && typeof session.stream.setWindow === 'function') {
+      session.stream.setWindow(rows, cols, 0, 0);
+    } else if (session.pty && typeof session.pty.resize === 'function') {
+      session.pty.resize(cols, rows);
+    }
+
+    if (state === 'gateshell-menu') {
+      if (session.stream) {
+        session.stream.write('\x0c');
+      } else if (session.pty) {
+        session.pty.write('\x0c');
+      }
+      return appendBastionKeepaliveLog(session, {
+        source,
+        status: 'ok',
+        method: 'GateShell 菜单刷新',
+        location: 'GateShell 菜单',
+        detail: '已发送窗口重绘与 Ctrl+L 菜单刷新，重置堡垒机空闲计时'
+      });
+    }
+
+    const assetLabel = session.currentAsset?.name || session.currentAsset?.assetName || '目标资产';
+    return appendBastionKeepaliveLog(session, {
+      source,
+      status: 'ok',
+      method: '无感窗口保活',
+      location: `资产: ${assetLabel}`,
+      detail: '当前位于目标资产内，已发送无感窗口保活信号（不注入任何字符）'
+    });
+  } catch (error) {
+    return appendBastionKeepaliveLog(session, {
+      source,
+      status: 'error',
+      method: '保活异常',
+      detail: error.message || '发送保活信号失败'
+    });
+  }
+}
+
+function configureBastionKeepalive(sessionId, options = {}) {
+  const session = findLiveSessionById(sessionId);
+  if (!session || session.closed || !session.isBastion || !session.keepalive) {
+    throw new Error('堡垒机会话不可用');
+  }
+
+  const prevEnabled = Boolean(session.keepalive.enabled);
+  const nextEnabled = options.enabled !== undefined ? Boolean(options.enabled) : prevEnabled;
+  const nextInterval = options.intervalSec !== undefined
+    ? Math.min(Math.max(Number.parseInt(options.intervalSec, 10) || 180, 30), 1800)
+    : session.keepalive.intervalSec;
+
+  session.keepalive.enabled = nextEnabled;
+  session.keepalive.intervalSec = nextInterval;
+  stopBastionKeepaliveTimer(session);
+
+  if (nextEnabled) {
+    session.keepalive.timer = setInterval(() => {
+      if (session.closed) {
+        stopBastionKeepaliveTimer(session);
+        return;
+      }
+      try {
+        triggerBastionKeepalive(session.id, 'auto');
+      } catch (error) {
+        // ignore
+      }
+    }, nextInterval * 1000);
+  }
+
+  if (options.silent !== true) {
+    appendBastionKeepaliveLog(session, {
+      source: 'config',
+      status: 'info',
+      method: nextEnabled ? '启用自动保活' : '暂停自动保活',
+      detail: nextEnabled
+        ? `已开启自动保活，每 ${nextInterval} 秒执行一次`
+        : '已手动关闭自动保活'
+    });
+  }
+
+  return getBastionKeepaliveSnapshot(session);
+}
+
+const BASTION_UPLOAD_MAX_BYTES = 100 * 1024 * 1024; // 100 MB
+
+function quotePosixPathAllowTilde(remotePath) {
+  const trimmed = String(remotePath || '').trim();
+  if (!trimmed) return "''";
+  if (trimmed === '~') return '"$HOME"';
+  if (trimmed.startsWith('~/')) {
+    return `"$HOME/"${quotePosixShellArg(trimmed.slice(2))}`;
+  }
+  return quotePosixShellArg(trimmed);
+}
+
+function resolveBastionRemoteFilePath(uploadItem = {}, fileName = 'file') {
+  const safeName = path.posix.basename(String(fileName || 'file')) || 'file';
+  const explicitRemotePath = String(uploadItem.remotePath || '').trim();
+  if (explicitRemotePath) {
+    if (explicitRemotePath === '~') return `~/${safeName}`;
+    if (explicitRemotePath === '.') return `./${safeName}`;
+    if (explicitRemotePath.endsWith('/')) return `${explicitRemotePath}${safeName}`;
+    return explicitRemotePath;
+  }
+
+  const rawDir = String(uploadItem.targetDirectory || '/tmp').trim() || '/tmp';
+  if (rawDir === '~') return `~/${safeName}`;
+  if (rawDir === '.') return `./${safeName}`;
+  if (rawDir === '/') return `/${safeName}`;
+  const cleanDir = rawDir.replace(/\/+$/, '');
+  return `${cleanDir}/${safeName}`;
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function waitForSessionOutputRegex(session, regex, timeoutMs = 15000) {
+  if (!session.outputListeners) {
+    session.outputListeners = new Set();
+  }
+  return new Promise((resolve, reject) => {
+    let buffer = '';
+    let settled = false;
+
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      session.outputListeners?.delete(onChunk);
+    };
+
+    const onChunk = (chunk) => {
+      if (settled) return;
+      buffer += stripAnsiCodes(chunk);
+      if (buffer.length > 32768) {
+        buffer = buffer.slice(buffer.length - 32768);
+      }
+      const match = regex.exec(buffer);
+      if (match) {
+        settled = true;
+        cleanup();
+        resolve(match);
+      }
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('等待目标终端响应超时'));
+    }, timeoutMs);
+
+    session.outputListeners.add(onChunk);
+  });
+}
+
+async function writeToBastionTerminal(session, data) {
+  if (!session || session.closed) {
+    throw new Error('堡垒机会话已断开');
+  }
+  if (session.stream) {
+    const ok = session.stream.write(data);
+    if (!ok && typeof session.stream.once === 'function') {
+      await new Promise((resolve) => {
+        const t = setTimeout(resolve, 15000);
+        session.stream.once('drain', () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+    }
+    return;
+  }
+  if (session.pty) {
+    session.pty.write(data);
+    return;
+  }
+  throw new Error('堡垒机终端输出流不可用');
+}
+
+async function uploadLocalFileToBastionSession(sessionId, uploadItem) {
+  const session = findLiveSessionById(sessionId);
+  const uploadId = uploadItem.uploadId || generateSshUploadId();
+  const localPath = String(uploadItem.localPath || '');
+  const fileName = String(uploadItem.fileName || path.basename(localPath) || 'file');
+
+  if (!session || session.closed || !session.isBastion || (!session.stream && !session.pty)) {
+    const message = '堡垒机会话不可用，无法上传文件';
+    broadcastSshUploadEvent(sessionId, {
+      uploadId,
+      source: uploadItem.source || 'ui',
+      fileName,
+      localPath,
+      status: 'error',
+      progress: 0,
+      message
+    });
+    return { success: false, uploadId, fileName, localPath, error: message };
+  }
+
+  const bState = session.bastionState || '';
+  if (bState === 'authenticating' || bState === 'waiting-sms' || bState === 'switching-asset') {
+    const message = '请先完成堡垒机认证并进入目标机器后再上传文件';
+    broadcastSshUploadEvent(sessionId, {
+      uploadId,
+      source: uploadItem.source || 'ui',
+      fileName,
+      localPath,
+      status: 'error',
+      progress: 0,
+      message
+    });
+    return { success: false, uploadId, fileName, localPath, error: message };
+  }
+  if (bState === 'gateshell-menu') {
+    const message = '当前停留在 GateShell 菜单，请先进入一台目标机器后再上传文件';
+    broadcastSshUploadEvent(sessionId, {
+      uploadId,
+      source: uploadItem.source || 'ui',
+      fileName,
+      localPath,
+      status: 'error',
+      progress: 0,
+      message
+    });
+    return { success: false, uploadId, fileName, localPath, error: message };
+  }
+
+  let localStat = null;
+  try {
+    localStat = await fs.promises.stat(localPath);
+  } catch (error) {
+    const message = `读取本地文件失败: ${error.message}`;
+    broadcastSshUploadEvent(sessionId, {
+      uploadId,
+      source: uploadItem.source || 'ui',
+      fileName,
+      localPath,
+      status: 'error',
+      progress: 0,
+      message
+    });
+    return { success: false, uploadId, fileName, localPath, error: message };
+  }
+
+  if (!localStat.isFile()) {
+    const message = `仅支持上传文件: ${fileName}`;
+    broadcastSshUploadEvent(sessionId, {
+      uploadId,
+      source: uploadItem.source || 'ui',
+      fileName,
+      localPath,
+      status: 'error',
+      progress: 0,
+      message
+    });
+    return { success: false, uploadId, fileName, localPath, error: message };
+  }
+
+  if (localStat.size > BASTION_UPLOAD_MAX_BYTES) {
+    const message = `文件 ${fileName} 超过堡垒机终端通道单文件上限 (100MB)`;
+    broadcastSshUploadEvent(sessionId, {
+      uploadId,
+      source: uploadItem.source || 'ui',
+      fileName,
+      localPath,
+      totalBytes: localStat.size,
+      status: 'error',
+      progress: 0,
+      message
+    });
+    return { success: false, uploadId, fileName, localPath, error: message };
+  }
+
+  const remotePath = resolveBastionRemoteFilePath(uploadItem, fileName);
+  const backupExisting = Boolean(uploadItem.backupExisting);
+  const createDirs = uploadItem.createDirs !== false;
+  const overwrite = uploadItem.overwrite !== false;
+  const parsedMode = parseRemoteFileMode(uploadItem.mode);
+  const token = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+  const tempB64 = `/tmp/.todox_up_${token}.b64`;
+  const eofMarker = `__TODOX_EOF_${token}__`;
+
+  let enteredHeredoc = false;
+  let disabledEcho = false;
+  session.uploading = true;
+
+  try {
+    broadcastSshUploadEvent(sessionId, {
+      uploadId,
+      source: uploadItem.source || 'ui',
+      fileName,
+      localPath,
+      remotePath,
+      totalBytes: localStat.size,
+      transferredBytes: 0,
+      progress: 1,
+      status: 'uploading',
+      message: `正在压缩并准备终端通道上传 ${fileName}...`
+    });
+
+    const rawBuffer = await fs.promises.readFile(localPath);
+    const localSha256 = crypto.createHash('sha256').update(rawBuffer).digest('hex');
+    const gzBuffer = zlib.gzipSync(rawBuffer, { level: 6 });
+    const base64Text = gzBuffer.toString('base64');
+
+    const b64Lines = [];
+    for (let offset = 0; offset < base64Text.length; offset += 76) {
+      b64Lines.push(base64Text.slice(offset, offset + 76));
+    }
+
+    // 1. 检测目标 Shell 就绪并关闭回显（防止终端被大量 base64 刷屏）
+    const readyPromise = waitForSessionOutputRegex(
+      session,
+      new RegExp(`__TODOX_RDY_${token}__`),
+      8000
+    );
+    await writeToBastionTerminal(
+      session,
+      `stty -echo 2>/dev/null; printf '%s%s\\n' '__TODOX_RDY_' '${token}__'\r`
+    );
+    disabledEcho = true;
+    try {
+      await readyPromise;
+    } catch (readyErr) {
+      throw new Error('目标终端未响应上传指令，请确认当前处于目标机 Shell 提示符下（而非菜单或 vim/top 等全屏程序）');
+    }
+
+    // 2. 启动 heredoc 写入临时 base64 文件
+    await writeToBastionTerminal(
+      session,
+      `cat << '${eofMarker}' > ${quotePosixShellArg(tempB64)}\r`
+    );
+    enteredHeredoc = true;
+    await sleepMs(60);
+
+    // 3. 分片流式写入 base64（每片 24 行 ≈ 1.8KB，避免超过内核 TTY 缓冲区）
+    const linesPerChunk = 24;
+    const totalLines = Math.max(b64Lines.length, 1);
+    let sentLines = 0;
+    let lastReportAt = 0;
+
+    for (let i = 0; i < b64Lines.length; i += linesPerChunk) {
+      if (session.closed) {
+        throw new Error('上传过程中堡垒机会话已断开');
+      }
+      const slice = b64Lines.slice(i, i + linesPerChunk).join('\n') + '\n';
+      await writeToBastionTerminal(session, slice);
+      sentLines = Math.min(b64Lines.length, i + linesPerChunk);
+
+      const now = Date.now();
+      if (now - lastReportAt >= 120 || sentLines === b64Lines.length) {
+        lastReportAt = now;
+        const ratio = sentLines / totalLines;
+        const progress = Math.min(92, Math.max(2, Number((2 + ratio * 90).toFixed(1))));
+        const transferredBytes = Math.round(localStat.size * ratio);
+        broadcastSshUploadEvent(sessionId, {
+          uploadId,
+          source: uploadItem.source || 'ui',
+          fileName,
+          localPath,
+          remotePath,
+          totalBytes: localStat.size,
+          transferredBytes,
+          progress,
+          status: 'uploading',
+          message: `终端通道传输中 ${fileName} (${progress}%)`
+        });
+      }
+
+      await sleepMs(25);
+    }
+
+    // 4. 结束 heredoc
+    await writeToBastionTerminal(session, `\n${eofMarker}\r`);
+    enteredHeredoc = false;
+    await sleepMs(80);
+
+    broadcastSshUploadEvent(sessionId, {
+      uploadId,
+      source: uploadItem.source || 'ui',
+      fileName,
+      localPath,
+      remotePath,
+      totalBytes: localStat.size,
+      transferredBytes: localStat.size,
+      progress: 95,
+      status: 'uploading',
+      message: `正在目标机解压并校验 SHA-256...`
+    });
+
+    // 5. 远端解压、可选备份、权限设置、SHA-256 校验并清理临时文件 + 恢复回显
+    const quotedTarget = quotePosixPathAllowTilde(remotePath);
+    const quotedTemp = quotePosixShellArg(tempB64);
+    const backupTs = formatBackupTimestamp();
+    const mkdirSnippet = createDirs
+      ? `mkdir -p "$_d" || { printf '%s%s:mkdir_failed\\n' '__TODOX_ERR_' '${token}__'; exit 1; }; `
+      : '';
+    const existsSnippet = backupExisting
+      ? `if [ -f "$_t" ]; then _b="$_t.bak-${backupTs}"; cp -p "$_t" "$_b" || { printf '%s%s:backup_failed\\n' '__TODOX_ERR_' '${token}__'; exit 1; }; fi; `
+      : (!overwrite
+        ? `if [ -e "$_t" ]; then printf '%s%s:target_exists\\n' '__TODOX_ERR_' '${token}__'; exit 1; fi; `
+        : '');
+    const chmodSnippet = parsedMode !== null
+      ? `chmod ${parsedMode.toString(8)} "$_t" 2>/dev/null || true; `
+      : '';
+
+    const finishCmd = [
+      `( _t=${quotedTarget}; _d=$(dirname "$_t"); _b=""; `,
+      mkdirSnippet,
+      `if [ -d "$_t" ]; then printf '%s%s:target_is_dir\\n' '__TODOX_ERR_' '${token}__'; exit 1; fi; `,
+      existsSnippet,
+      `(base64 -d ${quotedTemp} 2>/dev/null || base64 -D ${quotedTemp} 2>/dev/null) | gzip -dc > "$_t.todox.tmp" `,
+      `&& mv -f "$_t.todox.tmp" "$_t" `,
+      `&& { ${chmodSnippet}true; } `,
+      `&& _h=$( (sha256sum "$_t" 2>/dev/null || shasum -a 256 "$_t" 2>/dev/null) | awk '{print $1}' ) `,
+      `&& printf '%s%s:%s|%s\\n' '__TODOX_OK_' '${token}__' "$_h" "$_b" `,
+      `|| { rm -f "$_t.todox.tmp"; printf '%s%s:decode_failed\\n' '__TODOX_ERR_' '${token}__'; } ); `,
+      `rm -f ${quotedTemp}; stty echo 2>/dev/null\r`
+    ].join('');
+
+    const resultPromise = waitForSessionOutputRegex(
+      session,
+      new RegExp(`__TODOX_(OK|ERR)_${token}__:([^\\r\\n]*)`),
+      90000
+    );
+    await writeToBastionTerminal(session, finishCmd);
+    disabledEcho = false;
+
+    const match = await resultPromise;
+    const outcome = match[1];
+    const detail = String(match[2] || '').trim();
+
+    if (outcome === 'ERR') {
+      const errMap = {
+        mkdir_failed: `无法创建远端目录 (${remotePath})`,
+        target_is_dir: `目标路径是一个目录，无法作为文件写入: ${remotePath}`,
+        target_exists: `远端文件已存在且未开启覆盖: ${remotePath}`,
+        backup_failed: `备份旧文件失败: ${remotePath}`,
+        decode_failed: '远端 base64/gzip 解码写入失败（请确认目标机存在 base64 与 gzip 命令且磁盘空间充足）'
+      };
+      throw new Error(errMap[detail] || `远端写入失败: ${detail || '未知错误'}`);
+    }
+
+    const [remoteHashRaw = '', backupPathRaw = ''] = detail.split('|');
+    const remoteHash = remoteHashRaw.trim().toLowerCase();
+    const backupPath = backupPathRaw.trim();
+
+    if (remoteHash && remoteHash !== localSha256) {
+      throw new Error(`SHA-256 校验不一致（本地 ${localSha256.slice(0, 12)} ≠ 远端 ${remoteHash.slice(0, 12)}）`);
+    }
+
+    const doneMessage = backupPath
+      ? `已上传 ${fileName} -> ${remotePath}（SHA-256 校验通过，旧文件已备份至 ${backupPath}）`
+      : `已上传 ${fileName} -> ${remotePath}（SHA-256 校验通过）`;
+
+    broadcastSshUploadEvent(sessionId, {
+      uploadId,
+      source: uploadItem.source || 'ui',
+      fileName,
+      localPath,
+      remotePath,
+      backupPath,
+      sha256: localSha256,
+      totalBytes: localStat.size,
+      transferredBytes: localStat.size,
+      progress: 100,
+      status: 'completed',
+      message: doneMessage
+    });
+
+    return {
+      success: true,
+      uploadId,
+      fileName,
+      localPath,
+      remotePath,
+      backupPath,
+      sha256: localSha256,
+      totalBytes: localStat.size
+    };
+  } catch (error) {
+    if (!session.closed) {
+      try {
+        if (enteredHeredoc) {
+          await writeToBastionTerminal(session, `\x03\rrm -f ${quotePosixShellArg(tempB64)} 2>/dev/null; stty echo 2>/dev/null\r`);
+        } else if (disabledEcho) {
+          await writeToBastionTerminal(session, `\rstty echo 2>/dev/null\r`);
+        }
+      } catch (recoverErr) {
+        // ignore
+      }
+    }
+
+    const errorMessage = `上传 ${fileName} 失败: ${error.message}`;
+    broadcastSshUploadEvent(sessionId, {
+      uploadId,
+      source: uploadItem.source || 'ui',
+      fileName,
+      localPath,
+      remotePath,
+      totalBytes: localStat?.size || 0,
+      progress: 0,
+      status: 'error',
+      message: errorMessage
+    });
+    return {
+      success: false,
+      uploadId,
+      fileName,
+      localPath,
+      remotePath,
+      error: error.message
+    };
+  } finally {
+    session.uploading = false;
+  }
+}
+
+function queueBastionSessionUploads(sessionId, localPaths, options = {}) {
+  const session = findLiveSessionById(sessionId);
+  if (!session || session.closed || !session.isBastion) {
+    throw new Error('堡垒机会话不可用');
+  }
+
+  const targetDirectory = String(options.targetDirectory || '/tmp').trim() || '/tmp';
+  const remotePath = String(options.remotePath || '').trim();
+  const overwrite = options.overwrite !== false;
+  const backupExisting = Boolean(options.backupExisting);
+  const createDirs = options.createDirs !== false;
+  const mode = options.mode;
+  const source = String(options.source || 'ui');
+
+  const uploadItems = localPaths.map((localPath) => ({
+    uploadId: generateSshUploadId(),
+    localPath,
+    fileName: path.basename(localPath),
+    targetDirectory,
+    remotePath: localPaths.length === 1 ? remotePath : '',
+    overwrite,
+    backupExisting,
+    createDirs,
+    mode,
+    source
+  }));
+
+  uploadItems.forEach((item) => {
+    broadcastSshUploadEvent(sessionId, {
+      uploadId: item.uploadId,
+      source,
+      fileName: item.fileName,
+      localPath: item.localPath,
+      remotePath: resolveBastionRemoteFilePath(item, item.fileName),
+      progress: 0,
+      status: 'queued',
+      message: `排队等待上传 ${item.fileName}`
+    });
+  });
+
+  const runUploads = async () => {
+    const results = [];
+    for (const item of uploadItems) {
+      const res = await uploadLocalFileToBastionSession(sessionId, item);
+      results.push(res);
+    }
+    return results;
+  };
+
+  const previousQueue = session.uploadQueue || Promise.resolve();
+  const currentTaskPromise = previousQueue
+    .catch(() => {})
+    .then(runUploads);
+
+  session.uploadQueue = currentTaskPromise.catch(() => {});
+
+  if (options.waitForCompletion) {
+    return currentTaskPromise.then((results) => ({
+      acceptedCount: uploadItems.length,
+      results
+    }));
+  }
+
+  return uploadItems.length;
 }
 
 function createNativeSshSession(connection, options = {}) {
@@ -3456,7 +4205,9 @@ function buildEmbeddedSshOptions(connection) {
     username,
     tryKeyboard: true,
     readyTimeout: isBastion ? 180000 : 25000,
-    keepaliveInterval: 10000,
+    // 堡垒机 (如 SSHD_0.9.8 / GateShell) 不响应 keepalive@openssh.com 全局请求，
+    // 关闭 ssh2 协议层 keepaliveInterval 避免 30 秒超时自杀，改用底层 TCP KeepAlive + 应用层保活。
+    keepaliveInterval: isBastion ? 0 : 10000,
     keepaliveCountMax: 3
   };
 
@@ -3520,7 +4271,17 @@ function formatForXtermDisplay(text = '') {
 
 function appendSshSessionOutput(session, text) {
   if (!session || !text) return;
-  const next = `${session.recentOutput || ''}${String(text)}`;
+  const chunk = String(text);
+  const next = `${session.recentOutput || ''}${chunk}`;
+  if (session.outputListeners && session.outputListeners.size > 0) {
+    for (const listener of Array.from(session.outputListeners)) {
+      try {
+        listener(chunk);
+      } catch (error) {
+        // ignore listener errors
+      }
+    }
+  }
   session.recentOutput = next.length > SSH_RECENT_OUTPUT_MAX_CHARS
     ? next.slice(next.length - SSH_RECENT_OUTPUT_MAX_CHARS)
     : next;
@@ -3611,6 +4372,9 @@ function getActiveSshSessionsForRenderer(options = {}) {
       bastionType: session.bastionType || '',
       bastionState: session.bastionState || '',
       currentAsset: session.currentAsset || null,
+      bastionConnectedAt: session.bastionConnectedAt || 0,
+      pendingMfa: getPendingMfaForSession(session.id),
+      keepalive: session.isBastion ? getBastionKeepaliveSnapshot(session) : null,
       status: session.status || 'connecting',
       message: session.message || '',
       homeDir: session.homeDir || '',
@@ -3638,6 +4402,9 @@ function getActiveSshSessionsForRenderer(options = {}) {
       bastionType: session.bastionType || '',
       bastionState: session.bastionState || '',
       currentAsset: session.currentAsset || null,
+      bastionConnectedAt: session.bastionConnectedAt || 0,
+      pendingMfa: getPendingMfaForSession(session.id),
+      keepalive: session.isBastion ? getBastionKeepaliveSnapshot(session) : null,
       status: session.status || 'connected',
       message: session.message || '',
       homeDir: '',
@@ -3939,6 +4706,15 @@ async function createEmbeddedSshSession(connection, options = {}) {
       message: currentSession?.message || `已连接到 ${normalized.username}@${normalized.host}`
     });
 
+    if (resolved.isBastion) {
+      try {
+        client._sock?.setKeepAlive?.(true, 30000);
+        client._sock?.setNoDelay?.(true);
+      } catch (e) {
+        // ignore
+      }
+    }
+
     if (!resolved.isBastion) {
       (async () => {
         let sftp = null;
@@ -4017,6 +4793,11 @@ async function createEmbeddedSshSession(connection, options = {}) {
 
         if (resolved.isBastion) {
           attachBastionAutomatorToSession(session, resolved.bastion, resolved.initialAsset, 'ssh2');
+          configureBastionKeepalive(session.id, {
+            enabled: true,
+            intervalSec: session.keepalive?.intervalSec || 60,
+            silent: false
+          });
         }
 
         stream.on('data', (chunk) => {
@@ -4075,6 +4856,14 @@ async function createEmbeddedSshSession(connection, options = {}) {
     if (session) {
       session.status = 'error';
       session.message = error.message;
+      if (session.isBastion && session.keepalive) {
+        appendBastionKeepaliveLog(session, {
+          source: 'system',
+          status: 'error',
+          method: '连接错误',
+          detail: error.message || 'SSH 连接发生错误'
+        });
+      }
     }
     rejectReady(error);
     broadcastSshSessionEvent({
@@ -4576,6 +5365,7 @@ function normalizeSshConnectionForRenderer(connection) {
     totpConfig: normalizeTotpConfig(
       connection.totpConfig !== undefined ? connection.totpConfig : connection.totp_config
     ),
+    assetUsername: String(connection.assetUsername || connection.asset_username || '').trim(),
     assetPassword: connection.assetPassword || connection.asset_password
       ? (decryptPassword(connection.assetPassword || connection.asset_password) || '')
       : ''
@@ -4586,6 +5376,7 @@ function normalizeSshConnectionForStorage(connection) {
   if (!connection || typeof connection !== 'object') return connection;
   const password = connection.password === undefined || connection.password === null ? '' : String(connection.password);
   const totpSecret = connection.totpSecret === undefined || connection.totpSecret === null ? '' : String(connection.totpSecret).trim();
+  const assetUsername = connection.assetUsername === undefined || connection.assetUsername === null ? '' : String(connection.assetUsername).trim();
   const assetPassword = connection.assetPassword === undefined || connection.assetPassword === null ? '' : String(connection.assetPassword);
   const totpConfig = normalizeTotpConfig(
     connection.totpConfig !== undefined ? connection.totpConfig : connection.totp_config
@@ -4595,6 +5386,7 @@ function normalizeSshConnectionForStorage(connection) {
     password: password ? encryptPassword(password) : null,
     totpSecret: totpSecret ? encryptPassword(totpSecret) : null,
     totpConfig: JSON.stringify(totpConfig),
+    assetUsername: assetUsername || null,
     assetPassword: assetPassword ? encryptPassword(assetPassword) : null
   };
 }
@@ -5235,6 +6027,145 @@ ipcMain.handle('return-ssh-bastion-menu', async (event, sessionId) => {
   }
 });
 
+ipcMain.handle('set-bastion-keepalive', async (event, sessionId, options = {}) => {
+  try {
+    const keepalive = configureBastionKeepalive(sessionId, options || {});
+    return { success: true, keepalive };
+  } catch (error) {
+    console.error('配置堡垒机保活失败:', error);
+    return { success: false, error: error.message };
+  }
+});
+
+ipcMain.handle('trigger-bastion-keepalive', async (event, sessionId) => {
+  try {
+    const record = triggerBastionKeepalive(sessionId, 'manual');
+    const session = findLiveSessionById(sessionId);
+    return {
+      success: true,
+      record,
+      keepalive: session ? getBastionKeepaliveSnapshot(session) : null
+    };
+  } catch (error) {
+    console.error('手动触发堡垒机保活失败:', error);
+    return { success: false, error: error.message };
+  }
+});
+
+ipcMain.handle('get-bastion-keepalive-logs', async (event, sessionId) => {
+  try {
+    const session = findLiveSessionById(sessionId);
+    if (!session || !session.isBastion) {
+      return { success: true, keepalive: null };
+    }
+    return {
+      success: true,
+      keepalive: getBastionKeepaliveSnapshot(session)
+    };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+
+ipcMain.handle('clear-bastion-keepalive-logs', async (event, sessionId) => {
+  try {
+    const session = findLiveSessionById(sessionId);
+    if (session?.keepalive) {
+      session.keepalive.logs = [];
+    }
+    return {
+      success: true,
+      keepalive: session ? getBastionKeepaliveSnapshot(session) : null
+    };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+
+ipcMain.handle('upload-bastion-session-files', async (event, sessionId, localPaths, uploadOptions = {}) => {
+  try {
+    const normalizedSessionId = String(sessionId || '').trim();
+    const acceptedPaths = Array.from(new Set((Array.isArray(localPaths) ? localPaths : [])
+      .map(item => String(item || '').trim())
+      .filter(Boolean)))
+      .slice(0, 20);
+
+    if (!normalizedSessionId) {
+      throw new Error('会话 ID 不能为空');
+    }
+    if (!acceptedPaths.length) {
+      throw new Error('没有可上传的本地文件');
+    }
+
+    const safeOptions = uploadOptions && typeof uploadOptions === 'object'
+      ? {
+          targetDirectory: String(uploadOptions.targetDirectory || '/tmp').trim() || '/tmp',
+          remotePath: String(uploadOptions.remotePath || '').trim(),
+          overwrite: uploadOptions.overwrite !== false,
+          backupExisting: Boolean(uploadOptions.backupExisting),
+          createDirs: uploadOptions.createDirs !== false,
+          mode: uploadOptions.mode
+        }
+      : {};
+
+    const acceptedCount = queueBastionSessionUploads(normalizedSessionId, acceptedPaths, safeOptions);
+    return {
+      success: true,
+      acceptedCount
+    };
+  } catch (error) {
+    console.error('堡垒机终端上传文件失败:', error);
+    return { success: false, error: error.message };
+  }
+});
+
+ipcMain.handle('select-and-upload-bastion-files', async (event, sessionId, uploadOptions = {}) => {
+  try {
+    const normalizedSessionId = String(sessionId || '').trim();
+    if (!normalizedSessionId) {
+      throw new Error('会话 ID 不能为空');
+    }
+
+    const session = findLiveSessionById(normalizedSessionId);
+    if (!session || !session.isBastion) {
+      throw new Error('堡垒机会话不可用');
+    }
+    if (['authenticating', 'waiting-sms', 'switching-asset'].includes(session.bastionState)) {
+      throw new Error('请先完成堡垒机认证并进入目标机器后再上传文件');
+    }
+    if (session.bastionState === 'gateshell-menu') {
+      throw new Error('当前停留在 GateShell 菜单，请先进入一台目标机器后再上传文件');
+    }
+
+    const openResult = await dialog.showOpenDialog(mainWindow, {
+      title: '选择要上传到堡垒机目标机器的文件',
+      properties: ['openFile', 'multiSelections']
+    });
+
+    if (openResult.canceled || !Array.isArray(openResult.filePaths) || openResult.filePaths.length === 0) {
+      return { success: false, canceled: true };
+    }
+
+    const safeOptions = uploadOptions && typeof uploadOptions === 'object'
+      ? {
+          targetDirectory: String(uploadOptions.targetDirectory || '/tmp').trim() || '/tmp',
+          overwrite: uploadOptions.overwrite !== false,
+          backupExisting: Boolean(uploadOptions.backupExisting),
+          createDirs: uploadOptions.createDirs !== false
+        }
+      : {};
+
+    const acceptedCount = queueBastionSessionUploads(normalizedSessionId, openResult.filePaths.slice(0, 20), safeOptions);
+    return {
+      success: true,
+      acceptedCount
+    };
+  } catch (error) {
+    console.error('选择并上传堡垒机文件失败:', error);
+    return { success: false, error: error.message };
+  }
+});
+
 ipcMain.handle('submit-ssh-mfa-code', async (event, challengeId, code, options = {}) => {
   try {
     return submitMfaChallenge(challengeId, code, options || {});
@@ -5445,7 +6376,10 @@ ipcMain.handle('upload-ssh-session-files', async (event, sessionId, localPaths, 
         }
       : {};
 
-    const acceptedCount = queueSshSessionUploads(normalizedSessionId, acceptedPaths, safeOptions);
+    const targetSession = findLiveSessionById(normalizedSessionId);
+    const acceptedCount = targetSession?.isBastion
+      ? queueBastionSessionUploads(normalizedSessionId, acceptedPaths, safeOptions)
+      : queueSshSessionUploads(normalizedSessionId, acceptedPaths, safeOptions);
     return {
       success: true,
       acceptedCount
@@ -5481,7 +6415,10 @@ ipcMain.handle('select-and-upload-ssh-files', async (event, sessionId, uploadOpt
         }
       : {};
 
-    const acceptedCount = queueSshSessionUploads(normalizedSessionId, openResult.filePaths.slice(0, 50), safeOptions);
+    const targetSession = findLiveSessionById(normalizedSessionId);
+    const acceptedCount = targetSession?.isBastion
+      ? queueBastionSessionUploads(normalizedSessionId, openResult.filePaths.slice(0, 50), safeOptions)
+      : queueSshSessionUploads(normalizedSessionId, openResult.filePaths.slice(0, 50), safeOptions);
     return {
       success: true,
       acceptedCount
@@ -5728,6 +6665,8 @@ ipcMain.handle('resize-ssh-session', async (event, sessionId, cols, rows) => {
 
     const cmdSession = cmdSessions.get(String(sessionId));
     if (cmdSession && !cmdSession.closed && cmdSession.pty) {
+      cmdSession.lastCols = normalizedCols;
+      cmdSession.lastRows = normalizedRows;
       cmdSession.pty.resize(normalizedCols, normalizedRows);
       return { success: true };
     }
@@ -5737,6 +6676,8 @@ ipcMain.handle('resize-ssh-session', async (event, sessionId, cols, rows) => {
     }
 
     if (typeof session.stream.setWindow === 'function') {
+      session.lastCols = normalizedCols;
+      session.lastRows = normalizedRows;
       session.stream.setWindow(normalizedRows, normalizedCols, 0, 0);
     }
 

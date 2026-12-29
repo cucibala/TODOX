@@ -348,7 +348,15 @@ class GateShellAutomator {
       hostKey: 0
     };
     this.lastActionAt = 0;
+    this.lastPromptAt = {
+      username: 0,
+      password: 0,
+      protocol: 0,
+      port: 0,
+      hostKey: 0
+    };
     this.timers = new Set();
+    this.searchTimers = new Set();
     this.disposed = false;
     this.abortController = new AbortController();
   }
@@ -365,6 +373,25 @@ class GateShellAutomator {
     return timer;
   }
 
+  scheduleSearch(fn, delayMs) {
+    if (this.disposed) return null;
+    const timer = setTimeout(() => {
+      this.searchTimers.delete(timer);
+      if (!this.disposed) {
+        fn();
+      }
+    }, delayMs);
+    this.searchTimers.add(timer);
+    return timer;
+  }
+
+  clearSearchTimers() {
+    for (const timer of this.searchTimers) {
+      clearTimeout(timer);
+    }
+    this.searchTimers.clear();
+  }
+
   dispose() {
     this.disposed = true;
     try {
@@ -372,6 +399,7 @@ class GateShellAutomator {
     } catch (error) {
       // ignore
     }
+    this.clearSearchTimers();
     for (const timer of this.timers) {
       clearTimeout(timer);
     }
@@ -402,6 +430,13 @@ class GateShellAutomator {
   resetAssetPromptCounters() {
     this.assetSearchSent = false;
     this.assetPromptCounts = {
+      username: 0,
+      password: 0,
+      protocol: 0,
+      port: 0,
+      hostKey: 0
+    };
+    this.lastPromptAt = {
       username: 0,
       password: 0,
       protocol: 0,
@@ -452,10 +487,12 @@ class GateShellAutomator {
 
   triggerAssetSearch() {
     if (this.disposed || !this.pendingAsset || this.assetSearchSent) return;
+    if (this.state !== 'gateshell-menu') return;
     const asset = this.pendingAsset;
     const searchKey = String(asset.assetName || '').trim();
     if (!searchKey) return;
 
+    this.clearSearchTimers();
     this.assetSearchSent = true;
     this.setState('switching-asset', {
       force: true,
@@ -464,12 +501,26 @@ class GateShellAutomator {
     this.onNotice(`GateShell 自动搜索资产：${searchKey}`);
 
     this.write('/');
-    this.schedule(() => {
+    this.scheduleSearch(() => {
+      if (this.state !== 'switching-asset') return;
       this.write(`${searchKey}\r`);
-      this.schedule(() => {
+      this.scheduleSearch(() => {
+        if (this.state !== 'switching-asset') return;
         this.write('\r');
       }, 450);
     }, 220);
+  }
+
+  resolveEffectiveAssetUsername(asset) {
+    if (this.bastion && this.bastion.assetUsername) {
+      // 如果资产本身专门设置了不同于默认 root 的账号则用资产账号，否则统一使用堡垒机默认目标账号
+      const assetUser = String(asset?.username || '').trim();
+      if (assetUser && assetUser !== 'root') {
+        return assetUser;
+      }
+      return String(this.bastion.assetUsername).trim();
+    }
+    return String(asset?.username || '').trim() || 'root';
   }
 
   resolveEffectiveAssetPassword(asset) {
@@ -581,14 +632,15 @@ class GateShellAutomator {
     }
 
     // 2. 检测进入 GateShell 菜单（首次进入或从目标资产 exit 返回）
-    const isGateShellBanner = /\[GateShell\]/.test(recent) || /\d+\/\d+,\s*(?:name|ip|group)-(?:asc|desc)/.test(recent);
-    const hasAssetListReady = /\d+\/\d+,\s*(?:name|ip|group)-(?:asc|desc)/.test(recent);
+    const isGateShellBanner = /\[GateShell\]/i.test(recent);
+    const hasAssetListReady = /\d+\/\d+,\s*(?:name|ip|group)-(?:asc|desc)/i.test(recent);
 
-    if (isGateShellBanner && hasAssetListReady) {
+    if (isGateShellBanner || hasAssetListReady) {
       if (this.state !== 'gateshell-menu' || this.returningToMenu) {
         this.returningToMenu = false;
         this.currentAsset = null;
         this.smsPrompted = false;
+        this.resetAssetPromptCounters();
         this.tailBuffer = '';
         this.setState('gateshell-menu', {
           force: true,
@@ -596,76 +648,110 @@ class GateShellAutomator {
         });
 
         if (this.pendingAsset) {
-          this.schedule(() => {
+          const searchDelay = hasAssetListReady ? 260 : 650;
+          this.clearSearchTimers();
+          this.scheduleSearch(() => {
             this.triggerAssetSearch();
-          }, 260);
+          }, searchDelay);
         }
         return;
       }
     }
 
-    // 3. 目标资产二次登录字段自动应答
-    if (this.state === 'switching-asset' && this.pendingAsset) {
-      const target = this.pendingAsset;
+    // 3. 目标资产二次登录字段自动应答（无论点击左侧进入还是终端手动选机器，只要通过堡垒机认证均生效）
+    if (this.state !== 'authenticating' && this.state !== 'waiting-sms' && this.state !== 'error') {
+      const target = this.pendingAsset || {};
+      const assetUsername = this.resolveEffectiveAssetUsername(target);
       const assetPassword = this.resolveEffectiveAssetPassword(target);
+      const assetPort = Number(target.port) || 22;
+      const now = Date.now();
+      const canReply = (field, maxCount = 3, cooldownMs = 600) => {
+        return this.assetPromptCounts[field] < maxCount && (now - (this.lastPromptAt[field] || 0)) >= cooldownMs;
+      };
+      const markReplied = (field) => {
+        this.assetPromptCounts[field] += 1;
+        this.lastPromptAt[field] = now;
+        this.tailBuffer = '';
+      };
 
-      if (/<<\s*USERNAME\s*>>/i.test(clean) && this.assetPromptCounts.username < 1) {
-        this.assetPromptCounts.username += 1;
-        this.write(`${target.username || 'root'}\r`);
-        return;
-      }
+      // 优先检查最近的末尾内容（支持分片 chunk，不再受单包截断影响）
+      const promptTail = recent.slice(-260);
 
-      if (/<<\s*PASSWORD\s*>>/i.test(clean) && this.assetPromptCounts.password < 1) {
-        if (assetPassword) {
-          this.assetPromptCounts.password += 1;
-          this.onNotice(`已自动填入目标资产密码 (${target.name || target.assetName})`);
-          this.write(`${assetPassword}\r`);
-        } else {
-          this.onNotice('目标资产需要手动输入密码');
-        }
-        return;
-      }
-
-      if (/<<\s*PROTOCOL\s*>>/i.test(clean) && this.assetPromptCounts.protocol < 1) {
-        this.assetPromptCounts.protocol += 1;
+      if (/<<\s*PROTOCOL\s*>>/i.test(promptTail) && canReply('protocol', 3, 600)) {
+        markReplied('protocol');
+        this.onNotice('已自动应答目标资产协议：ssh');
         this.write('ssh\r');
         return;
       }
 
-      if (/<<\s*PORT\s*>>/i.test(clean) && this.assetPromptCounts.port < 1) {
-        this.assetPromptCounts.port += 1;
-        this.write(`${target.port || 22}\r`);
+      if (/<<\s*PORT\s*>>/i.test(promptTail) && canReply('port', 3, 600)) {
+        markReplied('port');
+        this.onNotice(`已自动应答目标资产端口：${assetPort}`);
+        this.write(`${assetPort}\r`);
         return;
       }
 
-      if (/are you sure you want to continue connecting/i.test(clean) && this.assetPromptCounts.hostKey < 1) {
-        this.assetPromptCounts.hostKey += 1;
+      if (/<<\s*USERNAME\s*>>/i.test(promptTail) && canReply('username', 3, 600)) {
+        markReplied('username');
+        this.onNotice(`已自动填入目标资产账号：${assetUsername}`);
+        this.write(`${assetUsername}\r`);
+        return;
+      }
+
+      if (/<<\s*PASSWORD\s*>>/i.test(promptTail) && canReply('password', 1, 800)) {
+        if (assetPassword) {
+          markReplied('password');
+          this.onNotice(`已自动填入目标资产密码${target.name ? ` (${target.name})` : ''}`);
+          this.write(`${assetPassword}\r`);
+        } else {
+          this.assetPromptCounts.password += 1;
+          this.onNotice('目标资产需要输入密码（可在堡垒机编辑页设置“目标资产默认密码”自动填充）');
+        }
+        return;
+      }
+
+      if (/are you sure you want to continue connecting/i.test(promptTail) && canReply('hostKey', 2, 600)) {
+        markReplied('hostKey');
         this.write('yes\r');
         return;
       }
 
-      if (/[Pp]assword[^:\r\n]*:\s*$/.test(recent) && this.assetPromptCounts.password < 1 && assetPassword) {
-        this.assetPromptCounts.password += 1;
-        this.onNotice(`已自动填入目标资产密码 (${target.name || target.assetName})`);
+      if (
+        this.state === 'switching-asset' &&
+        /[Pp]assword[^:\r\n]*:\s*$/.test(promptTail) &&
+        canReply('password', 1, 800) &&
+        assetPassword
+      ) {
+        markReplied('password');
+        this.onNotice(`已自动填入目标资产密码${target.name ? ` (${target.name})` : ''}`);
         this.write(`${assetPassword}\r`);
         return;
       }
 
+      // 一旦看到目标机登录欢迎语，立即取消未发出的 GateShell 搜索定时器
+      if (/last login:|welcome to /i.test(clean)) {
+        this.clearSearchTimers();
+      }
+
       // 检测已进入目标资产 Shell
-      const lines = recent.split('\n').map(l => l.trimEnd()).filter(Boolean);
-      const lastLine = lines[lines.length - 1] || '';
-      if (
-        this.assetSearchSent &&
-        !/\[GateShell\]/.test(lastLine) &&
-        (/\[[^\]\r\n]+@[^\]\r\n]+\][#\$]\s*$/.test(lastLine) ||
-          /(?:^|\s)[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+:[^\r\n]*[#\$]\s*$/.test(lastLine))
-      ) {
-        this.currentAsset = { ...target };
-        this.pendingAsset = null;
-        this.setState('in-asset', {
-          force: true,
-          message: `已进入资产：${target.name || target.assetName} (${target.host || ''})`
-        });
+      if (this.state === 'switching-asset' || this.state === 'gateshell-menu') {
+        const lines = recent.split('\n').map(l => l.trimEnd()).filter(Boolean);
+        const lastLine = lines[lines.length - 1] || '';
+        if (
+          !/\[GateShell\]/i.test(lastLine) &&
+          (/\[[^\]\r\n]+@[^\]\r\n]+\][#\$]\s*$/.test(lastLine) ||
+            /(?:^|\s)[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+:[^\r\n]*[#\$]\s*$/.test(lastLine))
+        ) {
+          this.clearSearchTimers();
+          this.currentAsset = this.pendingAsset
+            ? { ...this.pendingAsset }
+            : { name: lastLine.replace(/[#\$]\s*$/, '').trim(), assetName: '', host: '' };
+          this.pendingAsset = null;
+          this.setState('in-asset', {
+            force: true,
+            message: `已进入资产：${this.currentAsset.name}${this.currentAsset.host ? ` (${this.currentAsset.host})` : ''}`
+          });
+        }
       }
     }
   }

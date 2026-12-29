@@ -125,6 +125,10 @@ function buildToolDefinitions() {
             type: 'string',
             description: '可选：堡垒机 TOTP 密钥（支持 Base32/Base64/Raw 或 otpauth:// URI，加密存储）'
           },
+          assetUsername: {
+            type: 'string',
+            description: '可选：堡垒机目标服务器默认登录用户名（如 root / admin，所有下属机器统一复用）'
+          },
           assetPassword: {
             type: 'string',
             description: '可选：堡垒机默认目标资产密码（加密存储）'

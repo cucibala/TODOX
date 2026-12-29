@@ -43,6 +43,11 @@
         <SshConnectorPage v-if="currentPage === 'ssh'" />
       </KeepAlive>
 
+      <!-- 堡垒机 (GateShell) 页面 -->
+      <KeepAlive>
+        <BastionPage v-if="currentPage === 'bastion'" />
+      </KeepAlive>
+
       <!-- 工具箱页面 -->
       <KeepAlive>
         <ToolboxPage v-if="currentPage === 'tools'" />
@@ -108,6 +113,7 @@ import SettingsPage from './pages/SettingsPage.vue'
 import DocumentPage from './pages/DocumentPage.vue'
 import ToolboxPage from './pages/ToolboxPage.vue'
 import SshConnectorPage from './pages/SshConnectorPage.vue'
+import BastionPage from './pages/BastionPage.vue'
 import PasswordVaultPage from './pages/PasswordVaultPage.vue'
 import { useAppStore } from './stores/app'
 import { useTodoStore } from './stores/todo'

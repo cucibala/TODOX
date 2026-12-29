@@ -17,7 +17,7 @@
         </button>
         <button class="ssh-btn" @click="toggleTheme">{{ themeMode === 'dark' ? '浅色' : '深色' }}</button>
         <button class="ssh-btn" @click="loadConnections">刷新</button>
-        <button class="ssh-btn" @click="openImportAssetsDialog">导入资产</button>
+        <button class="ssh-btn" @click="appStore.currentPage = 'bastion'">堡垒机</button>
         <button class="ssh-btn" @click="createCmdTab">新建 CMD</button>
         <button class="ssh-btn primary" @click="handleCreateConnection">新建连接</button>
       </div>
@@ -1284,10 +1284,13 @@ let sshSessionEventBound = false
 let mcpStatusEventBound = false
 
 const filteredConnections = computed(() => {
+  const directConnections = connections.value.filter(
+    connection => connection.connectionType !== 'bastion' && connection.connectionType !== 'bastion-asset'
+  )
   const query = String(searchQuery.value || '').trim().toLowerCase()
-  if (!query) return connections.value
+  if (!query) return directConnections
 
-  return connections.value.filter((connection) => {
+  return directConnections.filter((connection) => {
     return [connection.name, connection.assetName, connection.host, connection.username, connection.note]
       .filter(Boolean)
       .some(value => String(value).toLowerCase().includes(query))
@@ -4306,7 +4309,7 @@ async function syncActiveSessionsFromMain(options = {}) {
 
     const newlyAddedIds = []
     for (const remote of result.sessions) {
-      if (!remote?.sessionId || ignoredSessionIds.has(remote.sessionId)) continue
+      if (!remote?.sessionId || remote.isBastion || ignoredSessionIds.has(remote.sessionId)) continue
       const existingTab = getSessionTab(remote.sessionId)
       if (existingTab) {
         existingTab.status = remote.status || existingTab.status

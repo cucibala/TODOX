@@ -5,7 +5,7 @@ export const useAppStore = defineStore('app', () => {
   // 状态
   const isAlwaysOnTop = ref(true)
   const showLockScreen = ref(false)
-  const currentPage = ref('home') // 'home' | 'settings' | 'chat' | 'document' | 'password-vault' | 'ssh' | 'tools'
+  const currentPage = ref('home') // 'home' | 'settings' | 'chat' | 'document' | 'password-vault' | 'ssh' | 'bastion' | 'tools'
   const isAppReady = ref(false) // 应用是否初始化完成
   const isQuickInputMode = ref(new URLSearchParams(window.location.search).get('quick') === '1')
 
@@ -133,7 +133,8 @@ export const useAppStore = defineStore('app', () => {
     electronAPI.onMcpUiEvent?.((payload) => {
       if (isQuickInputMode.value || !payload) return
       recordMcpUiEvent(payload)
-      if (payload.page && currentPage.value !== payload.page) {
+      const userInTerminalPage = currentPage.value === 'bastion' || currentPage.value === 'ssh'
+      if (payload.page && currentPage.value !== payload.page && (!userInTerminalPage || payload.forceSwitch)) {
         currentPage.value = payload.page
       }
     })
