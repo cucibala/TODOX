@@ -16,6 +16,7 @@ const {
   generateTotpAt,
   generateVerifiedTotp,
   parseHostsTsv,
+  parseGateShellMenuAssets,
   classifyInteractivePrompt,
   GateShellAutomator
 } = require('./ssh-bastion');
@@ -1753,6 +1754,7 @@ function createMfaChallenge(sessionId, payload = {}) {
       prompt,
       title,
       timeoutMs,
+      isRetry: Boolean(payload.isRetry),
       createdAt: Date.now()
     });
   });
@@ -1830,6 +1832,40 @@ function cancelMfaChallengesForSession(sessionId, reason = 'closed') {
   }
 }
 
+const sharedClientChannels = new Map();
+
+function registerClientSessionChannel(client, sessionId) {
+  if (!client || !sessionId) return;
+  let set = sharedClientChannels.get(client);
+  if (!set) {
+    set = new Set();
+    sharedClientChannels.set(client, set);
+  }
+  set.add(String(sessionId));
+}
+
+function unregisterClientSessionChannel(client, sessionId) {
+  if (!client) return 0;
+  const set = sharedClientChannels.get(client);
+  if (!set) return 0;
+  set.delete(String(sessionId));
+  const remaining = set.size;
+  if (remaining === 0) {
+    sharedClientChannels.delete(client);
+  }
+  return remaining;
+}
+
+function hasOtherClientChannels(client, sessionId) {
+  if (!client) return false;
+  const set = sharedClientChannels.get(client);
+  if (!set) return false;
+  for (const id of set) {
+    if (id !== String(sessionId)) return true;
+  }
+  return false;
+}
+
 function finalizeSshSession(sessionId, payload = {}) {
   const session = sshSessions.get(sessionId);
   if (!session || session.closed) return;
@@ -1852,7 +1888,9 @@ function finalizeSshSession(sessionId, payload = {}) {
   }
 
   try {
-    session.client?.removeAllListeners();
+    if (unregisterClientSessionChannel(session.client, sessionId) === 0) {
+      session.client?.removeAllListeners();
+    }
   } catch (error) {
     // ignore
   }
@@ -3169,7 +3207,33 @@ function switchBastionSessionAsset(sessionId, assetConnection, options = {}) {
     throw new Error('指定会话不是可用的堡垒机会话');
   }
 
-  const normalizedAsset = normalizeSshConnectionPayload(assetConnection, {
+  let mergedAssetInput = assetConnection;
+  if (db && assetConnection?.id) {
+    const freshAsset = normalizeSshConnectionForRenderer(db.getSshConnection(assetConnection.id));
+    if (freshAsset) {
+      mergedAssetInput = {
+        ...freshAsset,
+        ...assetConnection,
+        password: assetConnection.password !== undefined && assetConnection.password !== ''
+          ? assetConnection.password
+          : freshAsset.password
+      };
+    }
+  }
+  if (db && session.bastionConnectionId) {
+    const freshBastion = normalizeSshConnectionForRenderer(db.getSshConnection(session.bastionConnectionId));
+    if (freshBastion) {
+      session.bastionAutomator.bastion = {
+        ...session.bastionAutomator.bastion,
+        assetUsername: freshBastion.assetUsername || '',
+        assetPassword: freshBastion.assetPassword || '',
+        totpSecret: freshBastion.totpSecret || session.bastionAutomator.bastion?.totpSecret || '',
+        totpConfig: freshBastion.totpConfig || session.bastionAutomator.bastion?.totpConfig || {}
+      };
+    }
+  }
+
+  const normalizedAsset = normalizeSshConnectionPayload(mergedAssetInput, {
     validateKeyPath: false,
     requireName: false
   });
@@ -3185,6 +3249,189 @@ function switchBastionSessionAsset(sessionId, assetConnection, options = {}) {
     assetName: normalizedAsset.assetName,
     assetTitle: normalizedAsset.name || normalizedAsset.assetName,
     ...result
+  };
+}
+
+function findAuthenticatedBastionClientSession(bastionId) {
+  const targetId = String(bastionId || '').trim();
+  if (!targetId) return null;
+  for (const session of sshSessions.values()) {
+    if (!session || session.closed) continue;
+    if (!session.isBastion || !session.client) continue;
+    if (session.status !== 'connected') continue;
+    if (session.muxUnsupported) continue;
+    if (String(session.bastionConnectionId || '') === targetId) {
+      return session;
+    }
+  }
+  return null;
+}
+
+async function openBastionSessionTab(connection, options = {}) {
+  const resolved = resolveBastionConnectionProfile(connection);
+  if (!resolved.isBastion || !resolved.bastion) {
+    throw new Error('仅堡垒机或其资产支持多窗口打开');
+  }
+
+  const bastion = resolved.bastion;
+  const initialAsset = resolved.initialAsset || null;
+
+  const parentSession = !options.forceNewConnection && bastion.id
+    ? findAuthenticatedBastionClientSession(bastion.id)
+    : null;
+
+  if (parentSession && parentSession.client) {
+    try {
+      const muxStream = await new Promise((resolve, reject) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          reject(new Error('SSH 通道复用超时'));
+        }, 4500);
+
+        parentSession.client.shell(
+          {
+            term: APP_TERMINAL_TERM,
+            cols: 120,
+            rows: 32
+          },
+          (err, stream) => {
+            if (settled) {
+              try { stream?.end(); } catch (e) {}
+              return;
+            }
+            settled = true;
+            clearTimeout(timer);
+            if (err) {
+              reject(err);
+              return;
+            }
+            resolve(stream);
+          }
+        );
+      });
+
+      const sessionId = generateSshSessionId();
+      const target = parentSession.target || formatSshSessionTarget(bastion);
+      const title = initialAsset?.name || bastion.name || bastion.host;
+      const muxSession = {
+        id: sessionId,
+        client: parentSession.client,
+        stream: muxStream,
+        closed: false,
+        status: 'connected',
+        message: initialAsset
+          ? `已复用堡垒机通道，正在进入 ${initialAsset.name}...`
+          : '已通过堡垒机通道复用打开新窗口（免二次短信验证）',
+        title,
+        target,
+        connectionId: bastion.id || '',
+        isBastion: true,
+        isMuxChild: true,
+        bastionConnectionId: bastion.id || '',
+        bastionType: bastion.bastionType || 'gateshell',
+        bastionState: 'authenticating',
+        currentAsset: null,
+        bastionAutomator: null,
+        homeDir: '',
+        terminalCwd: '',
+        remoteUploadDir: '',
+        recentOutput: '',
+        profile: {
+          ...bastion,
+          password: '',
+          totpSecret: '',
+          assetPassword: ''
+        },
+        readyPromise: Promise.resolve(),
+        uploadQueue: Promise.resolve()
+      };
+
+      sshSessions.set(sessionId, muxSession);
+      registerClientSessionChannel(parentSession.client, sessionId);
+      attachBastionAutomatorToSession(muxSession, bastion, initialAsset, 'ssh2');
+      configureBastionKeepalive(muxSession.id, {
+        enabled: true,
+        intervalSec: 60,
+        silent: false
+      });
+
+      muxStream.on('data', (chunk) => {
+        const text = chunk.toString('utf8');
+        appendSshSessionOutput(muxSession, text);
+        if (muxSession.bastionAutomator) {
+          muxSession.bastionAutomator.handleChunk(text);
+        }
+        broadcastSshSessionEvent({
+          type: 'data',
+          sessionId,
+          connectionId: bastion.id || '',
+          data: text
+        });
+      });
+
+      if (muxStream.stderr) {
+        muxStream.stderr.on('data', (chunk) => {
+          const text = chunk.toString('utf8');
+          appendSshSessionOutput(muxSession, text);
+          broadcastSshSessionEvent({
+            type: 'data',
+            sessionId,
+            connectionId: bastion.id || '',
+            data: text
+          });
+        });
+      }
+
+      muxStream.on('close', () => {
+        if (!hasOtherClientChannels(parentSession.client, sessionId)) {
+          try { parentSession.client.end(); } catch (e) {}
+        }
+        finalizeSshSession(sessionId, { reason: 'stream-close' });
+      });
+
+      broadcastSshSessionEvent({
+        type: 'status',
+        status: 'connected',
+        sessionId,
+        connectionId: bastion.id || '',
+        message: muxSession.message
+      });
+
+      if (db && initialAsset?.id) {
+        db.touchSshConnection(initialAsset.id, new Date().toISOString());
+      }
+
+      return {
+        reused: false,
+        mux: true,
+        sessionId,
+        title,
+        target,
+        username: bastion.username,
+        host: bastion.host,
+        port: bastion.port,
+        connectionId: bastion.id || '',
+        isBastion: true,
+        isMuxChild: true,
+        bastionConnectionId: bastion.id || '',
+        bastionState: muxSession.bastionState || 'authenticating'
+      };
+    } catch (muxError) {
+      parentSession.muxUnsupported = true;
+      console.log(`堡垒机不支持 SSH 通道复用 (${muxError.message})，自动降级为独立连接窗口`);
+    }
+  }
+
+  const fresh = await createEmbeddedSshSession(connection, {
+    ...options,
+    forceNew: true
+  });
+  return {
+    ...fresh,
+    mux: false,
+    muxFallback: Boolean(parentSession)
   };
 }
 
@@ -3259,11 +3506,12 @@ function attachBastionAutomatorToSession(session, bastion, initialAsset, mode) {
     bastion,
     initialAsset,
     write: writeFn,
-    onNotice: (message) => {
+    onNotice: (message, level = 'info') => {
       broadcastSshSessionEvent({
         type: 'notice',
         sessionId: session.id,
         connectionId: session.connectionId || '',
+        level,
         message
       });
     },
@@ -3278,6 +3526,7 @@ function attachBastionAutomatorToSession(session, bastion, initialAsset, mode) {
     onStateChange: (snapshot) => {
       session.bastionState = snapshot.state;
       session.currentAsset = snapshot.currentAsset || null;
+      session.authFailedAsset = snapshot.authFailedAsset || null;
       if (snapshot.message) {
         session.message = snapshot.message;
       }
@@ -3286,9 +3535,25 @@ function attachBastionAutomatorToSession(session, bastion, initialAsset, mode) {
         if (session.keepalive?.enabled && !session.keepalive.timer) {
           configureBastionKeepalive(session.id, {
             enabled: true,
-            intervalSec: session.keepalive.intervalSec || 180,
+            intervalSec: session.keepalive.intervalSec || 60,
             silent: false
           });
+        }
+        if (!session.autoAssetSyncAttempted && session.bastionConnectionId && db && !automator.pendingAsset) {
+          const allConns = db.getSshConnections() || [];
+          const existingCount = allConns.filter(
+            c => c && c.connectionType === 'bastion-asset' && String(c.bastionId || '') === String(session.bastionConnectionId)
+          ).length;
+          if (existingCount === 0) {
+            session.autoAssetSyncAttempted = true;
+            setTimeout(() => {
+              if (!session.closed && session.bastionState === 'gateshell-menu' && !session.syncingAssets) {
+                syncBastionAssetsFromGateShell(session.id, { auto: true }).catch((err) => {
+                  console.warn('自动从 GateShell 拉取资产失败:', err?.message || err);
+                });
+              }
+            }, 900);
+          }
         }
       }
       if (snapshot.state === 'waiting-sms' && typeof session.notifyWaitingSms === 'function') {
@@ -3302,6 +3567,8 @@ function attachBastionAutomatorToSession(session, bastion, initialAsset, mode) {
         bastionState: snapshot.state,
         currentAsset: snapshot.currentAsset || null,
         pendingAsset: snapshot.pendingAsset || null,
+        authFailed: Boolean(snapshot.authFailed),
+        authFailedAsset: snapshot.authFailedAsset || null,
         message: snapshot.message || ''
       });
     }
@@ -3410,12 +3677,14 @@ function triggerBastionKeepalive(sessionId, source = 'auto') {
     throw new Error('堡垒机会话不可用');
   }
 
-  if (session.uploading) {
+  if (session.uploading || session.syncingAssets) {
     return appendBastionKeepaliveLog(session, {
       source,
       status: 'skipped',
-      method: '文件上传中跳过',
-      detail: '当前正在通过终端通道上传文件，已暂缓本次保活'
+      method: session.syncingAssets ? '拉取资产中跳过' : '文件上传中跳过',
+      detail: session.syncingAssets
+        ? '当前正在自动翻页拉取 GateShell 资产清单，已暂缓本次保活'
+        : '当前正在通过终端通道上传文件，已暂缓本次保活'
     });
   }
 
@@ -4019,6 +4288,240 @@ function queueBastionSessionUploads(sessionId, localPaths, options = {}) {
   return uploadItems.length;
 }
 
+async function syncBastionAssetsFromGateShell(sessionId, options = {}) {
+  const session = findLiveSessionById(sessionId);
+  if (!session || session.closed || !session.isBastion) {
+    throw new Error('堡垒机会话不可用，请先激活 GateShell');
+  }
+  if (!session.stream && !session.pty) {
+    throw new Error('堡垒机终端通道未就绪');
+  }
+  if (session.syncingAssets) {
+    throw new Error('正在从 GateShell 拉取资产列表，请稍候');
+  }
+  if (session.bastionState !== 'gateshell-menu') {
+    throw new Error(
+      session.bastionState === 'in-asset'
+        ? '当前位于目标机器内，请先点击「返回菜单」回到 GateShell 列表后再拉取资产'
+        : '请先完成 GateShell 认证进入资产菜单后再拉取资产'
+    );
+  }
+  if (!db || !session.bastionConnectionId) {
+    throw new Error('当前会话未绑定堡垒机配置，无法保存资产');
+  }
+
+  const bastionId = String(session.bastionConnectionId);
+  session.syncingAssets = true;
+
+  const collectedMap = new Map();
+  let knownTotal = 0;
+  let lastChunkAt = Date.now();
+
+  const ingestText = (text) => {
+    if (!text) return 0;
+    const parsed = parseGateShellMenuAssets(text);
+    if (parsed.totalCount > knownTotal) {
+      knownTotal = parsed.totalCount;
+    }
+    let added = 0;
+    for (const item of parsed.assets) {
+      if (!collectedMap.has(item.assetName)) {
+        added += 1;
+      }
+      collectedMap.set(item.assetName, item);
+    }
+    return added;
+  };
+
+  if (!session.outputListeners) {
+    session.outputListeners = new Set();
+  }
+  let rollingBuffer = '';
+  const onChunk = (chunk) => {
+    lastChunkAt = Date.now();
+    rollingBuffer += String(chunk || '');
+    if (rollingBuffer.length > 65536) {
+      rollingBuffer = rollingBuffer.slice(rollingBuffer.length - 65536);
+    }
+    ingestText(rollingBuffer);
+  };
+  session.outputListeners.add(onChunk);
+
+  try {
+    broadcastSshSessionEvent({
+      type: 'notice',
+      sessionId: session.id,
+      connectionId: session.connectionId || '',
+      message: '正在从 GateShell 自动扫描并拉取全部资产列表...'
+    });
+
+    ingestText(session.recentOutput || '');
+
+    if (collectedMap.size === 0) {
+      await writeToBastionTerminal(session, '\x0c');
+      await sleepMs(480);
+      ingestText(rollingBuffer);
+    }
+
+    const waitQuietAfterKey = async (ms = 360) => {
+      const start = Date.now();
+      await sleepMs(ms);
+      while (Date.now() - lastChunkAt < 120 && Date.now() - start < ms + 320) {
+        await sleepMs(60);
+      }
+    };
+
+    const getIndexRange = () => {
+      let minIdx = Infinity;
+      let maxIdx = 0;
+      for (const item of collectedMap.values()) {
+        if (item.index < minIdx) minIdx = item.index;
+        if (item.index > maxIdx) maxIdx = item.index;
+      }
+      return { minIdx: minIdx === Infinity ? 0 : minIdx, maxIdx };
+    };
+
+    const paginateDirection = async (dir) => {
+      const pageKey = dir === 'down' ? '\x1b[6~' : '\x1b[5~';
+      const stepKey = dir === 'down' ? '\x1b[B' : '\x1b[A';
+      let useArrowFallback = false;
+      let stagnantRounds = 0;
+
+      for (let step = 0; step < 26; step += 1) {
+        if (session.closed) break;
+        if (knownTotal > 0 && collectedMap.size >= knownTotal) break;
+
+        const beforeCount = collectedMap.size;
+        const beforeRange = getIndexRange();
+        rollingBuffer = '';
+
+        if (!useArrowFallback) {
+          await writeToBastionTerminal(session, pageKey);
+          await waitQuietAfterKey(380);
+        } else {
+          await writeToBastionTerminal(session, stepKey.repeat(16));
+          await waitQuietAfterKey(420);
+        }
+
+        const afterCount = collectedMap.size;
+        const afterRange = getIndexRange();
+        const madeProgress =
+          afterCount > beforeCount ||
+          (dir === 'down' && afterRange.maxIdx > beforeRange.maxIdx) ||
+          (dir === 'up' && afterRange.minIdx < beforeRange.minIdx);
+
+        if (madeProgress) {
+          stagnantRounds = 0;
+        } else if (!useArrowFallback && step === 0) {
+          useArrowFallback = true;
+          stagnantRounds = 0;
+        } else {
+          stagnantRounds += 1;
+          if (stagnantRounds >= 2) break;
+        }
+      }
+    };
+
+    if (knownTotal === 0 || collectedMap.size < knownTotal) {
+      await paginateDirection('down');
+    }
+    if (knownTotal > 0 && collectedMap.size < knownTotal) {
+      await paginateDirection('up');
+    }
+
+    const discovered = Array.from(collectedMap.values()).sort((a, b) => a.index - b.index);
+    if (discovered.length === 0) {
+      throw new Error('未在当前 GateShell 界面识别到资产列表，请确认停留在 GateShell 列表菜单后重试');
+    }
+
+    const existingAll = db.getSshConnections() || [];
+    const existingByAssetName = new Map();
+    for (const item of existingAll) {
+      if (item && item.connectionType === 'bastion-asset' && String(item.bastionId || '') === bastionId && item.assetName) {
+        existingByAssetName.set(String(item.assetName).trim(), item);
+      }
+    }
+
+    const now = new Date().toISOString();
+    let createdCount = 0;
+    let updatedCount = 0;
+    let unchangedCount = 0;
+
+    for (const asset of discovered) {
+      const existing = existingByAssetName.get(asset.assetName);
+      if (existing) {
+        const nextHost = asset.host || existing.host || asset.assetName;
+        const nextNote = existing.note || asset.note || '';
+        const needUpdate = nextHost !== existing.host || nextNote !== (existing.note || '');
+        if (needUpdate) {
+          db.updateSshConnection(existing.id, {
+            host: nextHost,
+            note: nextNote,
+            updatedAt: now
+          });
+          updatedCount += 1;
+        } else {
+          unchangedCount += 1;
+        }
+      } else {
+        const newAssetId = `ssh_asset_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const assetPayload = normalizeSshConnectionPayload({
+          id: newAssetId,
+          name: asset.alias || asset.assetName,
+          host: asset.host || asset.assetName,
+          port: asset.port || 22,
+          username: asset.username || 'root',
+          note: asset.note || '',
+          connectionType: 'bastion-asset',
+          bastionType: 'gateshell',
+          bastionId,
+          assetName: asset.assetName
+        });
+        db.addSshConnection({
+          ...normalizeSshConnectionForStorage(assetPayload),
+          createdAt: now,
+          updatedAt: now
+        });
+        createdCount += 1;
+      }
+    }
+
+    const summary = `已从 GateShell 拉取 ${discovered.length}${knownTotal ? `/${knownTotal}` : ''} 台机器（新增 ${createdCount}，更新 ${updatedCount}，保留已有 ${unchangedCount}）`;
+    broadcastSshSessionEvent({
+      type: 'bastion-assets-synced',
+      sessionId: session.id,
+      connectionId: session.connectionId || '',
+      bastionConnectionId: bastionId,
+      auto: Boolean(options.auto),
+      discoveredCount: discovered.length,
+      totalCount: knownTotal || discovered.length,
+      createdCount,
+      updatedCount,
+      unchangedCount,
+      message: summary
+    });
+    broadcastSshSessionEvent({
+      type: 'notice',
+      sessionId: session.id,
+      connectionId: session.connectionId || '',
+      message: summary
+    });
+
+    return {
+      success: true,
+      discoveredCount: discovered.length,
+      totalCount: knownTotal || discovered.length,
+      createdCount,
+      updatedCount,
+      unchangedCount,
+      message: summary
+    };
+  } finally {
+    session.outputListeners?.delete(onChunk);
+    session.syncingAssets = false;
+  }
+}
+
 function createNativeSshSession(connection, options = {}) {
   const resolved = resolveBastionConnectionProfile(connection);
   const effectiveProfile = resolved.isBastion ? resolved.bastion : resolved.direct;
@@ -4368,6 +4871,7 @@ function getActiveSshSessionsForRenderer(options = {}) {
       type: 'ssh',
       sessionMode: 'ssh2',
       isBastion: Boolean(session.isBastion),
+      isMuxChild: Boolean(session.isMuxChild),
       bastionConnectionId: session.bastionConnectionId || '',
       bastionType: session.bastionType || '',
       bastionState: session.bastionState || '',
@@ -4398,6 +4902,7 @@ function getActiveSshSessionsForRenderer(options = {}) {
       type: 'ssh-native',
       sessionMode: 'native',
       isBastion: Boolean(session.isBastion),
+      isMuxChild: Boolean(session.isMuxChild),
       bastionConnectionId: session.bastionConnectionId || '',
       bastionType: session.bastionType || '',
       bastionState: session.bastionState || '',
@@ -4564,9 +5069,12 @@ async function createEmbeddedSshSession(connection, options = {}) {
   };
 
   sshSessions.set(sessionId, sessionRecord);
+  registerClientSessionChannel(client, sessionId);
 
   let passwordPromptAttempts = 0;
   let totpPromptAttempts = 0;
+  let lastTotpWindowStart = 0;
+  let smsPromptAttempts = 0;
 
   client.on('keyboard-interactive', async (name, instructions, instructionsLang, prompts, finish) => {
     const liveSession = sshSessions.get(sessionId);
@@ -4609,18 +5117,30 @@ async function createEmbeddedSshSession(connection, options = {}) {
         }
 
         if (kind === 'totp') {
-          if (normalized.totpSecret && totpPromptAttempts === 0) {
+          const totpCfg = normalizeTotpConfig(normalized.totpConfig);
+          const nowSec = Date.now() / 1000;
+          const currentWindowStart = Math.floor(nowSec / totpCfg.period) * totpCfg.period;
+          const canAutoTotp = normalized.totpSecret && (
+            totpPromptAttempts === 0 ||
+            (totpPromptAttempts === 1 && currentWindowStart !== lastTotpWindowStart)
+          );
+          if (canAutoTotp) {
             totpPromptAttempts += 1;
-            const generated = await generateVerifiedTotp(normalized.totpSecret, normalized.totpConfig, {
+            const inHandshakeConfig = {
+              ...totpCfg,
+              minValidity: Math.min(totpCfg.minValidity, 3)
+            };
+            const generated = await generateVerifiedTotp(normalized.totpSecret, inHandshakeConfig, {
               onWait: (waitSec) => {
                 broadcastSshSessionEvent({
                   type: 'notice',
                   sessionId,
                   connectionId: normalized.id || '',
-                  message: `TOTP 即将刷新，等待 ${waitSec.toFixed(1)} 秒后自动填入下一时间窗验证码...`
+                  message: `TOTP 即将刷新，短暂等待 ${waitSec.toFixed(1)} 秒后自动填入...`
                 });
               }
             });
+            lastTotpWindowStart = generated.windowStart;
             broadcastSshSessionEvent({
               type: 'notice',
               sessionId,
@@ -4632,7 +5152,8 @@ async function createEmbeddedSshSession(connection, options = {}) {
             const inputCode = await createMfaChallenge(sessionId, {
               kind: 'totp',
               prompt: promptText || '请输入 TOTP 动态验证码',
-              title
+              title,
+              isRetry: totpPromptAttempts > 0
             });
             answers.push(inputCode);
           }
@@ -4640,8 +5161,14 @@ async function createEmbeddedSshSession(connection, options = {}) {
         }
 
         if (kind === 'sms') {
+          const isRetry = smsPromptAttempts > 0;
+          smsPromptAttempts += 1;
+          const instrText = String(instructions || '').trim();
+          const combinedPrompt = instrText && !promptText.includes(instrText)
+            ? `${instrText}\n${promptText || '请输入收到的短信验证码 (SMS)'}`
+            : (promptText || '请输入收到的短信验证码 (SMS)');
           liveSession.bastionState = 'waiting-sms';
-          liveSession.message = '等待输入短信验证码 (SMS)...';
+          liveSession.message = isRetry ? '短信验证码校验未通过，请重新输入...' : '等待输入短信验证码 (SMS)...';
           broadcastSshSessionEvent({
             type: 'bastion-state',
             sessionId,
@@ -4655,9 +5182,10 @@ async function createEmbeddedSshSession(connection, options = {}) {
 
           const smsCode = await createMfaChallenge(sessionId, {
             kind: 'sms',
-            prompt: promptText || '请输入收到的短信验证码 (SMS)',
+            prompt: combinedPrompt,
             title,
-            timeoutMs: 180000
+            timeoutMs: 180000,
+            isRetry
           });
           broadcastSshSessionEvent({
             type: 'notice',
@@ -4707,6 +5235,11 @@ async function createEmbeddedSshSession(connection, options = {}) {
     });
 
     if (resolved.isBastion) {
+      broadcastSshSessionEvent({
+        type: 'mfa-dismiss',
+        sessionId,
+        reason: 'auth-succeeded'
+      });
       try {
         client._sock?.setKeepAlive?.(true, 30000);
         client._sock?.setNoDelay?.(true);
@@ -4765,7 +5298,8 @@ async function createEmbeddedSshSession(connection, options = {}) {
           });
           rejectReady(error);
           try {
-            client.end();
+            if (!hasOtherClientChannels(client, sessionId)) { client.end(); }
+            finalizeSshSession(sessionId, { reason: 'stream-close' });
           } catch (closeError) {
             // ignore
           }
@@ -4782,7 +5316,8 @@ async function createEmbeddedSshSession(connection, options = {}) {
             // ignore
           }
           try {
-            client.end();
+            if (!hasOtherClientChannels(client, sessionId)) { client.end(); }
+            finalizeSshSession(sessionId, { reason: 'stream-close' });
           } catch (closeError) {
             // ignore
           }
@@ -4829,7 +5364,8 @@ async function createEmbeddedSshSession(connection, options = {}) {
 
         stream.on('close', () => {
           try {
-            client.end();
+            if (!hasOtherClientChannels(client, sessionId)) { client.end(); }
+            finalizeSshSession(sessionId, { reason: 'stream-close' });
           } catch (closeError) {
             // ignore
           }
@@ -4877,7 +5413,7 @@ async function createEmbeddedSshSession(connection, options = {}) {
 
   client.on('close', (hadError) => {
     rejectReady(new Error(hadError ? 'SSH 连接异常关闭' : 'SSH 连接已关闭'));
-    finalizeSshSession(sessionId, { reason: hadError ? 'error' : 'remote-close' });
+    for (const sid of Array.from(sharedClientChannels.get(client) || [sessionId])) { finalizeSshSession(sid, { reason: hadError ? 'error' : 'remote-close' }); }
   });
 
   broadcastSshSessionEvent({
@@ -4889,10 +5425,69 @@ async function createEmbeddedSshSession(connection, options = {}) {
   });
 
   if (normalized.proxyType === 'socks5') {
-    connectOptions.sock = await createSocksProxySocket(normalized, proxyPassword);
+    // SOCKS5 代理在 launchClientConnect 完成 TOTP 时间窗检查后再建立，避免预等待期间代理连接空闲超时
   }
 
-  client.connect(connectOptions);
+  const launchClientConnect = async () => {
+    try {
+      if (resolved.isBastion && normalized.totpSecret) {
+        const totpCfg = normalizeTotpConfig(normalized.totpConfig);
+        const nowSec = Date.now() / 1000;
+        const remaining = totpCfg.period - (nowSec % totpCfg.period);
+        // 在真正发起 SSH 连接前先等待 TOTP 进入新时间窗，避免连接打开后在 keyboard-interactive 里干等导致堡垒机服务端超时断开！
+        if (totpCfg.minValidity > 0 && remaining < totpCfg.minValidity) {
+          const targetTs = Date.now() + Math.ceil((remaining + 0.18) * 1000);
+          while (!sessionRecord.closed && Date.now() < targetTs) {
+            const leftSec = Math.max(0.1, (targetTs - Date.now()) / 1000);
+            const waitMsg = `当前 TOTP 仅剩 ${leftSec.toFixed(0)} 秒即将刷新，等待进入新时间窗后自动发起连接...`;
+            sessionRecord.message = waitMsg;
+            broadcastSshSessionEvent({
+              type: 'bastion-state',
+              sessionId,
+              connectionId: normalized.id || '',
+              bastionConnectionId: sessionRecord.bastionConnectionId || '',
+              bastionState: 'authenticating',
+              currentAsset: null,
+              message: waitMsg
+            });
+            await sleepMs(Math.min(500, Math.max(80, targetTs - Date.now())));
+          }
+          if (sessionRecord.closed) return;
+          const startMsg = '已进入新 TOTP 时间窗（有效期充足），正在发起堡垒机连接...';
+          sessionRecord.message = startMsg;
+          broadcastSshSessionEvent({
+            type: 'notice',
+            sessionId,
+            connectionId: normalized.id || '',
+            message: startMsg
+          });
+        }
+      }
+
+      if (sessionRecord.closed) return;
+      if (normalized.proxyType === 'socks5') {
+        connectOptions.sock = await createSocksProxySocket(normalized, proxyPassword);
+      }
+      if (sessionRecord.closed) return;
+      client.connect(connectOptions);
+    } catch (connectErr) {
+      if (!sessionRecord.closed) {
+        sessionRecord.status = 'error';
+        sessionRecord.message = connectErr.message;
+        broadcastSshSessionEvent({
+          type: 'status',
+          status: 'error',
+          sessionId,
+          connectionId: normalized.id || '',
+          message: connectErr.message
+        });
+        rejectReady(connectErr);
+        finalizeSshSession(sessionId, { reason: 'connect-error', error: connectErr.message });
+      }
+    }
+  };
+
+  void launchClientConnect();
 
   if (options.waitForReady) {
     await readyPromise;
@@ -5936,6 +6531,25 @@ ipcMain.handle('update-ssh-connection', async (event, connectionId, updates) => 
     });
 
     db.updateSshConnection(connectionId, normalizeSshConnectionForStorage(normalized));
+    if (normalized.connectionType === 'bastion') {
+      for (const s of [...sshSessions.values(), ...cmdSessions.values()]) {
+        if (!s || s.closed || !s.isBastion) continue;
+        if (String(s.bastionConnectionId || '') !== String(connectionId)) continue;
+        if (s.bastionAutomator) {
+          s.bastionAutomator.bastion = {
+            ...s.bastionAutomator.bastion,
+            assetUsername: normalized.assetUsername,
+            assetPassword: normalized.assetPassword,
+            totpSecret: normalized.totpSecret,
+            totpConfig: normalized.totpConfig
+          };
+        }
+        if (s.bastionSecrets) {
+          s.bastionSecrets.totpSecret = normalized.totpSecret || '';
+          s.bastionSecrets.totpConfig = normalized.totpConfig || {};
+        }
+      }
+    }
     return { success: true };
   } catch (error) {
     console.error('更新 SSH 连接失败:', error);
@@ -6003,6 +6617,19 @@ ipcMain.handle('connect-ssh-native-session', async (event, connection, options =
     };
   } catch (error) {
     console.error('创建原生 SSH 会话失败:', error);
+    return { success: false, error: error.message };
+  }
+});
+
+ipcMain.handle('open-bastion-tab', async (event, connection, options = {}) => {
+  try {
+    const result = await openBastionSessionTab(connection, options || {});
+    return {
+      success: true,
+      ...result
+    };
+  } catch (error) {
+    console.error('打开堡垒机新窗口失败:', error);
     return { success: false, error: error.message };
   }
 });
@@ -6078,6 +6705,19 @@ ipcMain.handle('clear-bastion-keepalive-logs', async (event, sessionId) => {
       keepalive: session ? getBastionKeepaliveSnapshot(session) : null
     };
   } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+
+ipcMain.handle('sync-bastion-assets', async (event, sessionId) => {
+  try {
+    const normalizedSessionId = String(sessionId || '').trim();
+    if (!normalizedSessionId) {
+      throw new Error('会话 ID 不能为空');
+    }
+    return await syncBastionAssetsFromGateShell(normalizedSessionId, { auto: false });
+  } catch (error) {
+    console.error('从 GateShell 拉取资产失败:', error);
     return { success: false, error: error.message };
   }
 });
@@ -6698,7 +7338,7 @@ ipcMain.handle('disconnect-ssh-session', async (event, sessionId) => {
         // ignore
       }
       try {
-        sshSession.client?.end();
+        if (!hasOtherClientChannels(sshSession.client, String(sessionId))) { sshSession.client?.end(); }
       } catch (error) {
         // ignore
       }

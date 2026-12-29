@@ -152,13 +152,24 @@
             <span class="bastion-panel-title">目标机器</span>
             <span class="bastion-panel-counter">{{ filteredAssets.length }} / {{ currentBastionAssets.length }}</span>
           </div>
-          <button
-            class="b-btn mini"
-            :disabled="!selectedBastion"
-            @click="openAssetEditor(null)"
-          >
-            + 新建机器
-          </button>
+          <div class="bastion-panel-head-actions">
+            <button
+              class="b-btn mini"
+              :class="{ primary: isGateShellActivated && currentBastionAssets.length === 0 }"
+              :disabled="!selectedBastion || syncingAssets || !isGateShellActivated"
+              :title="activeSessionState === 'gateshell-menu' ? '从当前 GateShell 自动翻页拉取全部机器（保留已有别名与独立密码）' : '请先激活 GateShell 并停留在菜单页后再拉取'"
+              @click="handleSyncBastionAssets"
+            >
+              {{ syncingAssets ? '拉取中...' : '拉取资产' }}
+            </button>
+            <button
+              class="b-btn mini"
+              :disabled="!selectedBastion"
+              @click="openAssetEditor(null)"
+            >
+              + 新建
+            </button>
+          </div>
         </div>
 
         <div v-if="!isGateShellActivated && currentBastionAssets.length > 0" class="bastion-step-hint">
@@ -204,7 +215,9 @@
 
           <div v-else-if="currentBastionAssets.length === 0" class="bastion-asset-empty">
             <div class="empty-title">当前堡垒机暂无机器</div>
-            <div class="empty-desc">点击「导入 hosts.tsv」批量导入，或点「+ 新建机器」添加单台资产。</div>
+            <div class="empty-desc">
+              无需手动写 hosts.tsv：直接点击上方「激活 GateShell」，登录后将自动从 GateShell 拉取全部机器（也可随时点「拉取资产」或「导入 hosts.tsv」）。
+            </div>
           </div>
 
           <div v-else-if="filteredAssets.length === 0" class="bastion-asset-empty">
@@ -226,7 +239,9 @@
               <div class="asset-card-identity">
                 <span class="asset-alias" :title="asset.name">{{ asset.name }}</span>
                 <span class="asset-ip">{{ asset.host }}</span>
-                <span v-if="isCurrentActiveAsset(asset)" class="asset-state-badge current">当前所在</span>
+                <span v-if="asset.password" class="asset-pwd-badge" title="已单独保存登录密码（优先于堡垒机默认密码）">独立密码</span>
+                <span v-if="isCurrentActiveAsset(asset)" class="asset-state-badge current">当前窗口</span>
+                <span v-else-if="findOpenTabForAsset(asset)" class="asset-state-badge opened">已打开</span>
                 <span v-else-if="isPendingSwitchAsset(asset)" class="asset-state-badge switching">进入中</span>
               </div>
               <div class="asset-card-actions">
@@ -238,8 +253,16 @@
                   {{ getAssetActionLabel(asset) }}
                 </button>
                 <button
+                  v-if="activeSessionState === 'in-asset' && !findOpenTabForAsset(asset)"
                   class="b-icon-btn"
-                  title="编辑资产"
+                  title="在当前窗口切换（退出当前机器并进入该机器）"
+                  @click.stop="handleSwitchInCurrentTab(asset)"
+                >
+                  ⇄
+                </button>
+                <button
+                  class="b-icon-btn"
+                  title="编辑机器 / 提前保存独立密码"
                   @click.stop="openAssetEditor(asset)"
                 >
                   ✎
@@ -310,6 +333,39 @@
         </div>
 
         <div v-else class="bastion-terminal-shell">
+          <!-- 多窗口标签栏（支持像 SSH 页面一样同时打开多个目标机器窗口） -->
+          <div class="bastion-tabs-bar">
+            <div class="bastion-tabs-scroll">
+              <div
+                v-for="(tab, idx) in currentBastionTabs"
+                :key="tab.sessionId"
+                class="bastion-tab-item"
+                :class="{ active: tab.sessionId === activeSession.sessionId }"
+                :title="tab.currentAsset ? `${tab.currentAsset.name} (${tab.currentAsset.host})` : tab.target"
+                @click="selectBastionTab(tab.sessionId)"
+              >
+                <span class="bastion-tab-dot" :data-state="getSessionState(tab)"></span>
+                <span class="bastion-tab-label">{{ getTabLabel(tab, idx) }}</span>
+                <span v-if="tab.isMuxChild" class="bastion-tab-mux" title="已复用主堡垒机认证通道，免二次短信验证">复用</span>
+                <button
+                  class="bastion-tab-close"
+                  title="关闭此窗口"
+                  @click.stop="handleCloseTab(tab.sessionId)"
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+            <button
+              class="b-btn mini bastion-new-tab-btn"
+              :disabled="!selectedBastion"
+              title="打开新的堡垒机终端窗口（优先尝试免短信通道复用，不支持时自动新建独立连接）"
+              @click="handleOpenNewBlankTab"
+            >
+              + 新窗口
+            </button>
+          </div>
+
           <div class="bastion-terminal-bar">
             <div class="terminal-bar-left">
               <span class="terminal-mode-tag">{{ activeSession.type === 'ssh-native' ? '原生 ConPTY' : 'SSH2 交互' }}</span>
@@ -320,6 +376,14 @@
               </span>
             </div>
             <div class="terminal-bar-right">
+              <button
+                v-if="activeSessionState !== 'in-asset'"
+                class="b-btn mini"
+                :title="showRawGateShell ? '隐藏原始 GateShell 菜单界面' : '查看底层原始 GateShell 终端输出'"
+                @click="toggleRawGateShellView"
+              >
+                {{ showRawGateShell ? '隐藏原始菜单' : '查看原始终端' }}
+              </button>
               <span class="terminal-session-id" :title="`会话 ID（MCP 可直接复用）：${activeSession.sessionId}`">
                 {{ activeSession.sessionId }}
               </span>
@@ -327,8 +391,8 @@
             </div>
           </div>
 
-          <!-- 堡垒机终端通道文件上传栏 -->
-          <div class="bastion-upload-bar">
+          <!-- 堡垒机终端通道文件上传栏（仅进入目标机器后展示，保持界面简洁） -->
+          <div v-if="activeSessionState === 'in-asset'" class="bastion-upload-bar">
             <div class="upload-bar-left">
               <span class="upload-bar-label">上传目录</span>
               <input
@@ -382,7 +446,88 @@
             @dragleave="handleTerminalDragLeave"
             @drop="handleTerminalDrop"
           >
-            <div ref="terminalHostRef" class="bastion-terminal-host"></div>
+            <div
+              v-for="tab in currentBastionTabs"
+              :key="tab.sessionId"
+              v-show="tab.sessionId === activeSession.sessionId"
+              :ref="(el) => setTerminalHostRef(tab.sessionId, el)"
+              class="bastion-terminal-host"
+            ></div>
+
+            <!-- 默认隐藏杂乱的 GateShell 原始 TUI 菜单，仅在进入目标机器后展示纯净终端（实色面板，无模糊） -->
+            <div v-if="showGateShellMask" class="bastion-tui-mask">
+              <div v-if="activeSession.authFailedAsset" class="tui-mask-card warning">
+                <div class="tui-mask-badge warning">自动登录未通过 · 已停止重试</div>
+                <h3>无法自动进入：{{ activeSession.authFailedAsset.name }}</h3>
+                <p class="tui-mask-desc">
+                  {{ activeSession.message || '该机器的密码与当前配置不匹配，已自动停止尝试并关闭密码弹窗，不会再闪屏循环。' }}
+                </p>
+                <div class="tui-mask-actions">
+                  <button class="b-btn primary" @click="openAuthFailedAssetEditor">
+                    编辑并保存该机器密码
+                  </button>
+                  <button class="b-btn" @click="revealRawGateShell">
+                    查看原始终端手动操作
+                  </button>
+                </div>
+              </div>
+
+              <div v-else-if="activeSessionState === 'waiting-sms'" class="tui-mask-card">
+                <div class="tui-mask-badge waiting">等待短信认证</div>
+                <h3>请输入最新收到的短信验证码 (SMS)</h3>
+                <p class="tui-mask-desc">
+                  完成本次短信验证后，GateShell 会话将自动保活并常驻后台，后续切换任意机器都无需重复验证。
+                </p>
+                <div class="tui-mask-actions">
+                  <button class="b-btn primary" @click="reopenPendingMfaDialog">
+                    打开短信验证码输入框
+                  </button>
+                  <button class="b-btn" @click="revealRawGateShell">
+                    查看原始终端
+                  </button>
+                </div>
+              </div>
+
+              <div v-else-if="activeSessionState === 'authenticating'" class="tui-mask-card">
+                <div class="tui-mask-badge">正在连接堡垒机</div>
+                <h3>{{ activeSession.title || 'GateShell' }} 认证中...</h3>
+                <p class="tui-mask-desc">{{ activeSession.message || '正在自动完成密码与 TOTP 动态码校验...' }}</p>
+                <div class="tui-mask-actions">
+                  <button class="b-btn" @click="revealRawGateShell">查看原始终端</button>
+                </div>
+              </div>
+
+              <div v-else-if="activeSessionState === 'switching-asset'" class="tui-mask-card">
+                <div class="tui-mask-badge">正在进入目标机器</div>
+                <h3>{{ activeSession.pendingAsset?.name || '目标机器' }}</h3>
+                <p class="tui-mask-desc">
+                  <span v-if="activeSession.pendingAsset?.host" class="mono">{{ activeSession.pendingAsset.host }} · </span>
+                  {{ activeSession.message || '正在自动完成登录，进入后将直接打开目标机 Shell...' }}
+                </p>
+                <div class="tui-mask-actions">
+                  <button class="b-btn" @click="handleReturnToMenu">取消进入</button>
+                  <button class="b-btn" @click="revealRawGateShell">查看原始终端</button>
+                </div>
+              </div>
+
+              <div v-else class="tui-mask-card">
+                <div class="tui-mask-badge ready">GateShell 已就绪 · 在线保活中</div>
+                <h3>请从左侧选择一台目标机器进入</h3>
+                <p class="tui-mask-desc">
+                  为避免 GateShell 原始菜单界面干扰，已自动隐藏底层列表；点击左侧任意机器后会直接打开目标机 Linux 终端。不同密码的机器可先点左侧 <strong>✎</strong> 提前保存独立密码。
+                </p>
+                <div class="tui-mask-actions">
+                  <button
+                    class="b-btn primary"
+                    :disabled="syncingAssets"
+                    @click="handleSyncBastionAssets"
+                  >
+                    {{ syncingAssets ? '正在从 GateShell 拉取机器...' : '从 GateShell 自动拉取/刷新全部机器' }}
+                  </button>
+                  <button class="b-btn" @click="revealRawGateShell">查看原始 GateShell 终端</button>
+                </div>
+              </div>
+            </div>
 
             <!-- 拖拽上传提示遮罩（纯色面板，无模糊效果） -->
             <div v-if="isTerminalDropActive" class="bastion-drop-overlay">
@@ -517,16 +662,23 @@
         <div class="b-mfa-box">
           <span class="b-mfa-tag" :data-kind="mfaDialog.kind">{{ mfaDialogKindTag }}</span>
           <div class="b-mfa-prompt">{{ mfaDialog.prompt }}</div>
-          <div v-if="mfaRemainingSeconds > 0" class="b-mfa-countdown">
-            请在 {{ mfaRemainingSeconds }} 秒内输入**最新收到**的验证码（如曾重连，旧短信码已失效）；认证成功后将自动开启保活并复用会话。
+          <div v-if="mfaDialog.reconnecting" class="b-mfa-status-info">
+            正在重新连接堡垒机并自动校验密码与 TOTP（若 TOTP 临近刷新会自动等待新时间窗），请稍候...
+          </div>
+          <div v-else-if="mfaDialog.errorText" class="b-mfa-error">
+            {{ mfaDialog.errorText }}
+          </div>
+          <div v-else-if="mfaRemainingSeconds > 0" class="b-mfa-countdown">
+            请在 {{ mfaRemainingSeconds }} 秒内输入最新收到的验证码；认证通过后弹窗会自动关闭并开启保活，如输错可直接重新输入。
           </div>
         </div>
 
-        <label class="b-field">
+        <label v-if="!mfaDialog.needsReconnect" class="b-field">
           <span>{{ mfaDialog.kind === 'password' ? '密码' : '验证码' }}</span>
           <input
             ref="mfaInputRef"
             v-model="mfaDialog.code"
+            :disabled="mfaDialog.submitting || mfaDialog.reconnecting"
             :type="mfaDialog.kind === 'password' ? 'password' : 'text'"
             autocomplete="one-time-code"
             :placeholder="mfaDialog.kind === 'sms' ? '输入收到的 6 位短信验证码' : '请输入验证码'"
@@ -535,7 +687,22 @@
         </label>
 
         <div class="b-dialog-actions">
-          <button class="b-btn primary" @click="submitMfaDialog">提交验证</button>
+          <button
+            v-if="mfaDialog.needsReconnect"
+            class="b-btn primary"
+            :disabled="mfaDialog.reconnecting"
+            @click="retryMfaReconnect"
+          >
+            {{ mfaDialog.reconnecting ? '正在重新认证...' : '重新发起认证' }}
+          </button>
+          <button
+            v-else
+            class="b-btn primary"
+            :disabled="mfaDialog.submitting || mfaDialog.reconnecting || !mfaDialog.challengeId"
+            @click="submitMfaDialog"
+          >
+            {{ mfaDialog.submitting ? '验证中...' : '提交验证' }}
+          </button>
           <button class="b-btn" @click="closeLocalMfaDialog">先收起</button>
           <button class="b-btn danger" @click="cancelMfaDialog">取消连接</button>
         </div>
@@ -711,10 +878,24 @@
           </label>
         </div>
 
-        <label class="b-field">
-          <span>单独资产密码（可留空继承堡垒机默认密码）</span>
-          <input v-model="assetDraft.password" type="password" placeholder="留空则继承所属堡垒机的默认资产密码" />
-        </label>
+        <div class="b-field">
+          <span>独立登录密码（提前保存，留空则继承堡垒机默认密码）</span>
+          <div class="b-inline-field">
+            <input
+              v-model="assetDraft.password"
+              :type="showAssetDraftPwd ? 'text' : 'password'"
+              placeholder="该机器密码与默认密码不同时填这里"
+            />
+            <button
+              type="button"
+              class="b-btn mini"
+              :disabled="!assetDraft.password"
+              @click="showAssetDraftPwd = !showAssetDraftPwd"
+            >
+              {{ showAssetDraftPwd ? '隐藏' : '显示' }}
+            </button>
+          </div>
+        </div>
 
         <label class="b-field">
           <span>备注</span>
@@ -722,7 +903,16 @@
         </label>
 
         <div class="b-dialog-actions">
-          <button class="b-btn primary" @click="saveAsset">保存</button>
+          <button
+            v-if="isGateShellActivated"
+            class="b-btn primary"
+            @click="saveAsset(true)"
+          >
+            保存并立即进入
+          </button>
+          <button class="b-btn" :class="{ primary: !isGateShellActivated }" @click="saveAsset(false)">
+            仅保存
+          </button>
           <button class="b-btn" @click="closeAssetEditor">取消</button>
         </div>
       </div>
@@ -862,7 +1052,8 @@ const selectedBastionId = ref(localStorage.getItem('bastion-selected-id') || '')
 const assetSearchQuery = ref('')
 const activeFilterChip = ref('all')
 
-const bastionSessions = ref({}) // { [bastionId]: sessionState }
+const openSessions = ref([]) // 支持多标签页并发窗口
+const activeSessionId = ref('')
 const showKeepalivePanel = ref(true)
 const keepaliveEnabled = ref(true)
 const keepaliveIntervalSec = ref(60)
@@ -870,9 +1061,8 @@ const nowTickMs = ref(Date.now())
 let clockTimer = null
 
 const terminalStageRef = ref(null)
-const terminalHostRef = ref(null)
-let terminalController = null
-let mountedSessionId = ''
+const terminalHostRefs = new Map() // sessionId -> HTMLElement
+const terminalControllers = new Map() // sessionId -> { terminal, fitAddon, ... }
 let resizeObserver = null
 let eventBound = false
 const sessionOutputBuffers = new Map()
@@ -884,6 +1074,9 @@ const isTerminalDropActive = ref(false)
 const terminalDragDepth = ref(0)
 const uploadTasks = ref([])
 const uploadDismissTimers = new Map()
+// 默认隐藏底层杂乱的 GateShell TUI 菜单界面，仅进入目标机器时展示终端（可随时手动切换查看）
+const showRawGateShell = ref(false)
+const syncingAssets = ref(false)
 
 // MFA 弹窗
 const mfaInputRef = ref(null)
@@ -895,7 +1088,11 @@ const mfaDialog = ref({
   prompt: '',
   title: '',
   code: '',
-  expiresAt: 0
+  expiresAt: 0,
+  submitting: false,
+  errorText: '',
+  needsReconnect: false,
+  reconnecting: false
 })
 
 // 堡垒机编辑弹窗
@@ -909,6 +1106,7 @@ let totpPreviewTimer = null
 
 // 资产编辑弹窗
 const showAssetDialog = ref(false)
+const showAssetDraftPwd = ref(false)
 const assetDraft = ref(createAssetDraft())
 
 // 导入弹窗
@@ -1060,9 +1258,15 @@ const filteredAssets = computed(() => {
   })
 })
 
+const currentBastionTabs = computed(() => {
+  if (!selectedBastionId.value) return []
+  return openSessions.value.filter(s => s && s.bastionConnectionId === selectedBastionId.value)
+})
+
 const activeSession = computed(() => {
-  if (!selectedBastionId.value) return null
-  return bastionSessions.value[selectedBastionId.value] || null
+  const list = currentBastionTabs.value
+  if (list.length === 0) return null
+  return list.find(s => s.sessionId === activeSessionId.value) || list[0]
 })
 
 const activeSessionState = computed(() => {
@@ -1080,6 +1284,13 @@ const canUploadToActiveBastion = computed(() => {
   const s = activeSession.value
   if (!s || s.status === 'closed' || s.status === 'error') return false
   return activeSessionState.value === 'in-asset'
+})
+
+const showGateShellMask = computed(() => {
+  const s = activeSession.value
+  if (!s || s.status === 'closed') return false
+  if (activeSessionState.value === 'in-asset') return false
+  return !showRawGateShell.value
 })
 
 const visibleUploadTasks = computed(() => {
@@ -1328,6 +1539,28 @@ async function handleTerminalDrop(event) {
   appStore.toast(`已开始上传 ${res.acceptedCount} 个文件到 ${uploadTargetDir.value.trim() || '/tmp'}`, 'info')
 }
 
+function getSessionState(s) {
+  if (!s || s.status === 'closed') return 'inactive'
+  if (s.status === 'error' || s.bastionState === 'error') return 'error'
+  return s.bastionState || 'authenticating'
+}
+
+function getTabLabel(tab, idx) {
+  if (tab?.currentAsset?.name) return tab.currentAsset.name
+  if (tab?.pendingAsset?.name && tab.bastionState === 'switching-asset') return `${tab.pendingAsset.name} (进入中)`
+  return `GateShell #${idx + 1}`
+}
+
+function findOpenTabForAsset(asset) {
+  if (!asset) return null
+  return currentBastionTabs.value.find((tab) => {
+    if (!tab || tab.status === 'closed' || tab.status === 'error') return false
+    const cur = tab.currentAsset
+    if (!cur) return false
+    return (cur.id && cur.id === asset.id) || (cur.assetName && cur.assetName === asset.assetName)
+  }) || null
+}
+
 function isCurrentActiveAsset(asset) {
   const cur = activeSession.value?.currentAsset
   if (!cur || !asset) return false
@@ -1342,9 +1575,10 @@ function isPendingSwitchAsset(asset) {
 
 function getAssetActionLabel(asset) {
   if (isCurrentActiveAsset(asset)) return '查看终端'
-  if (isPendingSwitchAsset(asset)) return '切换中...'
+  if (findOpenTabForAsset(asset)) return '切到窗口'
+  if (isPendingSwitchAsset(asset)) return '进入中...'
   if (!isGateShellActivated.value) return '激活并进入'
-  if (activeSession.value?.currentAsset) return '切换'
+  if (activeSession.value?.currentAsset) return '新窗口'
   return '进入'
 }
 
@@ -1356,6 +1590,42 @@ function toggleTheme() {
 function toggleKeepalivePanel() {
   showKeepalivePanel.value = !showKeepalivePanel.value
   nextTick(() => fitTerminal())
+}
+
+function toggleRawGateShellView() {
+  showRawGateShell.value = !showRawGateShell.value
+  if (showRawGateShell.value) {
+    nextTick(() => {
+      void fitTerminal()
+      focusTerminal()
+    })
+  }
+}
+
+function revealRawGateShell() {
+  showRawGateShell.value = true
+  nextTick(() => {
+    void fitTerminal()
+    focusTerminal()
+  })
+}
+
+function openAuthFailedAssetEditor() {
+  const failed = activeSession.value?.authFailedAsset
+  if (!failed) return
+  const matched = currentBastionAssets.value.find(
+    a => (failed.id && a.id === failed.id) || (failed.assetName && a.assetName === failed.assetName)
+  )
+  if (matched) {
+    openAssetEditor(matched)
+  } else {
+    openAssetEditor({
+      name: failed.name,
+      assetName: failed.assetName,
+      host: failed.host,
+      bastionId: selectedBastionId.value
+    })
+  }
 }
 
 function getTerminalTheme() {
@@ -1407,30 +1677,67 @@ function getTerminalTheme() {
   }
 }
 
-function disposeTerminal() {
-  if (!terminalController) return
-  try { terminalController.dataDisposable?.dispose?.() } catch (e) {}
-  try { terminalController.resizeDisposable?.dispose?.() } catch (e) {}
-  try { terminalController.detachListeners?.() } catch (e) {}
-  try { terminalController.terminal?.dispose?.() } catch (e) {}
-  terminalController = null
-  mountedSessionId = ''
+function setTerminalHostRef(sessionId, el) {
+  if (!sessionId) return
+  if (el) {
+    terminalHostRefs.set(sessionId, el)
+  } else {
+    terminalHostRefs.delete(sessionId)
+  }
 }
 
-async function fitTerminal() {
-  if (!terminalController || !mountedSessionId) return
+function disposeTerminal(sessionId = '') {
+  if (sessionId) {
+    const ctrl = terminalControllers.get(sessionId)
+    if (!ctrl) return
+    try { ctrl.dataDisposable?.dispose?.() } catch (e) {}
+    try { ctrl.resizeDisposable?.dispose?.() } catch (e) {}
+    try { ctrl.detachListeners?.() } catch (e) {}
+    try { ctrl.terminal?.dispose?.() } catch (e) {}
+    terminalControllers.delete(sessionId)
+    return
+  }
+  for (const sid of Array.from(terminalControllers.keys())) {
+    disposeTerminal(sid)
+  }
+}
+
+async function fitTerminal(sessionId = '') {
+  const targetId = sessionId || activeSession.value?.sessionId
+  if (!targetId) return
+  const ctrl = terminalControllers.get(targetId)
+  if (!ctrl) return
   try {
-    terminalController.fitAddon.fit()
+    ctrl.fitAddon.fit()
     await electronAPI?.resizeSshSession?.(
-      mountedSessionId,
-      terminalController.terminal.cols,
-      terminalController.terminal.rows
+      targetId,
+      ctrl.terminal.cols,
+      ctrl.terminal.rows
     )
   } catch (e) {}
 }
 
-function focusTerminal() {
-  terminalController?.terminal?.focus?.()
+function focusTerminal(sessionId = '') {
+  const targetId = sessionId || activeSession.value?.sessionId
+  if (!targetId) return
+  terminalControllers.get(targetId)?.terminal?.focus?.()
+}
+
+let ctrlCConfirmPending = false
+async function confirmSendCtrlCToGateShell(targetSessionId) {
+  if (ctrlCConfirmPending) return
+  ctrlCConfirmPending = true
+  try {
+    const ok = await appStore.confirm(
+      '当前位于 GateShell 界面（尚未进入目标机 Shell），发送 Ctrl+C 可能会直接断开整个堡垒机会话并需要重新短信认证。\n\n仅在确认屏幕正停留在「<< PASSWORD >>」输入框时才需要发送。确定发送 Ctrl+C 吗？'
+    )
+    if (ok) {
+      await electronAPI?.writeSshSession?.(targetSessionId, '\x03')
+    }
+  } finally {
+    ctrlCConfirmPending = false
+    focusTerminal()
+  }
 }
 
 async function readClipboard() {
@@ -1450,23 +1757,21 @@ async function writeClipboard(text) {
   if (navigator?.clipboard?.writeText) await navigator.clipboard.writeText(text)
 }
 
-async function mountTerminalForActiveSession() {
-  const session = activeSession.value
-  if (!session) {
-    disposeTerminal()
-    return
-  }
+async function mountTerminalForActiveSession(explicitSessionId = '') {
+  const session = explicitSessionId
+    ? findSessionBySessionId(explicitSessionId)
+    : activeSession.value
+  if (!session) return
 
   await nextTick()
-  const hostEl = terminalHostRef.value
+  const targetSessionId = session.sessionId
+  const hostEl = terminalHostRefs.get(targetSessionId)
   if (!hostEl) return
 
-  if (terminalController && mountedSessionId === session.sessionId) {
-    await fitTerminal()
+  if (terminalControllers.has(targetSessionId)) {
+    await fitTerminal(targetSessionId)
     return
   }
-
-  disposeTerminal()
 
   const fitAddon = new FitAddon()
   const terminal = new Terminal({
@@ -1483,12 +1788,11 @@ async function mountTerminalForActiveSession() {
   terminal.open(hostEl)
   fitAddon.fit()
 
-  const targetSessionId = session.sessionId
   const pasteFn = async (explicitText = '') => {
     const txt = explicitText || (await readClipboard())
     if (!txt) return
     await electronAPI?.writeSshSession?.(targetSessionId, txt)
-    focusTerminal()
+    focusTerminal(targetSessionId)
   }
 
   const copyListener = (event) => {
@@ -1522,10 +1826,18 @@ async function mountTerminalForActiveSession() {
   terminal.attachCustomKeyEventHandler((event) => {
     if (event.type !== 'keydown') return true
     const key = String(event.key || '').toLowerCase()
-    if ((event.ctrlKey || event.metaKey) && !event.altKey && key === 'c' && terminal.hasSelection?.()) {
-      event.preventDefault()
-      void writeClipboard(terminal.getSelection())
-      return false
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && key === 'c') {
+      if (terminal.hasSelection?.()) {
+        event.preventDefault()
+        void writeClipboard(terminal.getSelection())
+        return false
+      }
+      const curTab = findSessionBySessionId(targetSessionId)
+      if (getSessionState(curTab) !== 'in-asset') {
+        event.preventDefault()
+        void confirmSendCtrlCToGateShell(targetSessionId)
+        return false
+      }
     }
     if ((event.ctrlKey || event.metaKey) && !event.altKey && key === 'v') {
       event.preventDefault()
@@ -1542,7 +1854,7 @@ async function mountTerminalForActiveSession() {
     void electronAPI?.resizeSshSession?.(targetSessionId, cols, rows)
   })
 
-  terminalController = {
+  terminalControllers.set(targetSessionId, {
     terminal,
     fitAddon,
     dataDisposable,
@@ -1554,8 +1866,7 @@ async function mountTerminalForActiveSession() {
         el.removeEventListener('contextmenu', contextListener, true)
       })
     }
-  }
-  mountedSessionId = targetSessionId
+  })
 
   const buffered = sessionOutputBuffers.get(targetSessionId) || ''
   if (buffered) {
@@ -1564,8 +1875,10 @@ async function mountTerminalForActiveSession() {
     terminal.writeln(`[TodoX] ${session.message}`)
   }
 
-  await fitTerminal()
-  focusTerminal()
+  await fitTerminal(targetSessionId)
+  if (activeSession.value?.sessionId === targetSessionId) {
+    focusTerminal(targetSessionId)
+  }
 }
 
 function appendOutputBuffer(sessionId, text) {
@@ -1576,28 +1889,87 @@ function appendOutputBuffer(sessionId, text) {
 }
 
 function findSessionBySessionId(sessionId) {
-  for (const s of Object.values(bastionSessions.value)) {
-    if (s && s.sessionId === sessionId) return s
-  }
-  return null
+  if (!sessionId) return null
+  return openSessions.value.find(s => s && s.sessionId === sessionId) || null
 }
 
-function upsertBastionSession(bastionId, patch) {
+function upsertSessionById(sessionId, patch = {}) {
+  if (!sessionId) return null
+  const idx = openSessions.value.findIndex(s => s && s.sessionId === sessionId)
+  if (idx >= 0) {
+    const existing = openSessions.value[idx]
+    const merged = {
+      ...existing,
+      ...patch,
+      sessionId,
+      keepalive: patch.keepalive !== undefined
+        ? patch.keepalive
+        : (existing.keepalive || { enabled: keepaliveEnabled.value, intervalSec: keepaliveIntervalSec.value, count: 0, lastAt: '', lastStatus: '', logs: [] })
+    }
+    const copy = [...openSessions.value]
+    copy[idx] = merged
+    openSessions.value = copy
+    return merged
+  }
+
+  const bastionId = patch.bastionConnectionId || patch.connectionId || selectedBastionId.value
   if (!bastionId) return null
-  const existing = bastionSessions.value[bastionId] || {}
-  const merged = {
-    ...existing,
-    ...patch,
+  const created = {
+    sessionId,
+    connectionId: patch.connectionId || bastionId,
     bastionConnectionId: bastionId,
-    keepalive: patch.keepalive !== undefined
-      ? patch.keepalive
-      : (existing.keepalive || { enabled: keepaliveEnabled.value, intervalSec: keepaliveIntervalSec.value, count: 0, lastAt: '', lastStatus: '', logs: [] })
+    title: patch.title || 'GateShell',
+    target: patch.target || '',
+    type: patch.type || 'ssh',
+    isMuxChild: Boolean(patch.isMuxChild),
+    status: patch.status || 'connecting',
+    bastionState: patch.bastionState || 'authenticating',
+    currentAsset: patch.currentAsset || null,
+    pendingAsset: patch.pendingAsset || null,
+    authFailedAsset: patch.authFailedAsset || null,
+    bastionConnectedAt: patch.bastionConnectedAt || Date.now(),
+    pendingMfa: patch.pendingMfa || null,
+    message: patch.message || '',
+    keepalive: patch.keepalive || { enabled: keepaliveEnabled.value, intervalSec: keepaliveIntervalSec.value, count: 0, lastAt: '', lastStatus: '', logs: [] }
   }
-  bastionSessions.value = {
-    ...bastionSessions.value,
-    [bastionId]: merged
+  openSessions.value = [...openSessions.value, created]
+  return created
+}
+
+function removeSessionById(sessionId) {
+  if (!sessionId) return
+  disposeTerminal(sessionId)
+  sessionOutputBuffers.delete(sessionId)
+  const remaining = openSessions.value.filter(s => s && s.sessionId !== sessionId)
+  openSessions.value = remaining
+  if (activeSessionId.value === sessionId) {
+    const nextInBastion = remaining.find(s => s.bastionConnectionId === selectedBastionId.value)
+    activeSessionId.value = nextInBastion?.sessionId || ''
   }
-  return merged
+}
+
+async function selectBastionTab(sessionId) {
+  if (!sessionId) return
+  activeSessionId.value = sessionId
+  showRawGateShell.value = false
+  const cur = findSessionBySessionId(sessionId)
+  if (cur?.keepalive) {
+    keepaliveEnabled.value = Boolean(cur.keepalive.enabled)
+    keepaliveIntervalSec.value = Number(cur.keepalive.intervalSec) || 60
+  }
+  await mountTerminalForActiveSession(sessionId)
+  await fitTerminal(sessionId)
+  focusTerminal(sessionId)
+}
+
+async function handleCloseTab(sessionId) {
+  if (!sessionId) return
+  await electronAPI?.disconnectSshSession?.(sessionId)
+  removeSessionById(sessionId)
+  appStore.toast('已关闭该堡垒机窗口', 'info')
+  if (activeSession.value) {
+    await mountTerminalForActiveSession(activeSession.value.sessionId)
+  }
 }
 
 async function loadAllData() {
@@ -1617,7 +1989,6 @@ async function syncActiveBastionSessions() {
   const res = await electronAPI.getActiveSshSessions({ includeRecentOutput: true })
   if (!res?.success || !Array.isArray(res.sessions)) return
 
-  const nextMap = { ...bastionSessions.value }
   for (const remote of res.sessions) {
     if (!remote?.isBastion) continue
     const bId = remote.bastionConnectionId || remote.connectionId
@@ -1625,31 +1996,35 @@ async function syncActiveBastionSessions() {
     if (remote.recentOutput && !sessionOutputBuffers.has(remote.sessionId)) {
       sessionOutputBuffers.set(remote.sessionId, remote.recentOutput)
     }
-    nextMap[bId] = {
-      sessionId: remote.sessionId,
+    const existing = findSessionBySessionId(remote.sessionId)
+    upsertSessionById(remote.sessionId, {
       connectionId: remote.connectionId || bId,
       bastionConnectionId: bId,
       title: remote.title || 'GateShell',
       target: remote.target || '',
       type: remote.type || 'ssh',
+      isMuxChild: Boolean(remote.isMuxChild),
       status: remote.status || 'connected',
       bastionState: remote.bastionState || 'authenticating',
       currentAsset: remote.currentAsset || null,
-      pendingAsset: null,
-      bastionConnectedAt: remote.bastionConnectedAt || nextMap[bId]?.bastionConnectedAt || Date.now(),
+      pendingAsset: existing?.pendingAsset || null,
+      bastionConnectedAt: remote.bastionConnectedAt || existing?.bastionConnectedAt || Date.now(),
       pendingMfa: remote.pendingMfa || null,
       message: remote.message || '',
-      keepalive: remote.keepalive || nextMap[bId]?.keepalive || {
+      keepalive: remote.keepalive || existing?.keepalive || {
         enabled: true,
-        intervalSec: 180,
+        intervalSec: 60,
         count: 0,
         lastAt: '',
         lastStatus: '',
         logs: []
       }
-    }
+    })
   }
-  bastionSessions.value = nextMap
+
+  if (!activeSessionId.value || !currentBastionTabs.value.some(s => s.sessionId === activeSessionId.value)) {
+    activeSessionId.value = currentBastionTabs.value[0]?.sessionId || ''
+  }
 
   const cur = activeSession.value
   if (cur?.keepalive) {
@@ -1673,7 +2048,7 @@ async function activateGateShell(useNative = false) {
       appStore.toast('当前会话正在等待输入短信验证码，请先在弹窗中输入最新短信码，避免重复触发导致旧码失效', 'warning')
       return
     }
-    appStore.toast('当前堡垒机已有存活会话，无需重复激活', 'info')
+    appStore.toast('当前堡垒机已有存活会话，如需多开请点终端栏右侧「+ 新窗口」', 'info')
     focusTerminal()
     return
   }
@@ -1689,22 +2064,25 @@ async function activateGateShell(useNative = false) {
 
   if (res.reused) {
     await syncActiveBastionSessions()
+    if (res.sessionId) activeSessionId.value = res.sessionId
     appStore.toast('已切换到当前已激活的 GateShell 会话', 'success')
     focusTerminal()
     return
   }
 
   sessionOutputBuffers.set(res.sessionId, '')
-  upsertBastionSession(bastion.id, {
-    sessionId: res.sessionId,
+  upsertSessionById(res.sessionId, {
     connectionId: bastion.id,
+    bastionConnectionId: bastion.id,
     title: bastion.name,
     target: res.target || formatEndpoint(bastion),
     type: useNative ? 'ssh-native' : 'ssh',
+    isMuxChild: false,
     status: useNative ? 'connected' : 'connecting',
     bastionState: res.bastionState || 'authenticating',
     currentAsset: null,
     pendingAsset: null,
+    authFailedAsset: null,
     bastionConnectedAt: Date.now(),
     message: `正在连接堡垒机 ${formatEndpoint(bastion)}...`,
     keepalive: {
@@ -1716,33 +2094,141 @@ async function activateGateShell(useNative = false) {
       logs: []
     }
   })
+  activeSessionId.value = res.sessionId
+  await mountTerminalForActiveSession(res.sessionId)
+}
 
-  await mountTerminalForActiveSession()
+async function handleOpenNewBlankTab() {
+  if (!selectedBastion.value) return
+  const bastion = selectedBastion.value
+  const res = await electronAPI?.openBastionTab?.(toPlain(bastion), {})
+  if (!res?.success) {
+    appStore.toast(res?.error || '打开新窗口失败', 'error')
+    return
+  }
+  sessionOutputBuffers.set(res.sessionId, '')
+  upsertSessionById(res.sessionId, {
+    connectionId: bastion.id,
+    bastionConnectionId: bastion.id,
+    title: bastion.name,
+    target: res.target || formatEndpoint(bastion),
+    type: 'ssh',
+    isMuxChild: Boolean(res.mux),
+    status: res.mux ? 'connected' : 'connecting',
+    bastionState: res.bastionState || 'authenticating',
+    currentAsset: null,
+    pendingAsset: null,
+    authFailedAsset: null,
+    bastionConnectedAt: Date.now(),
+    message: res.mux
+      ? '已通过通道复用打开新窗口（免二次短信验证）'
+      : (res.muxFallback ? '堡垒机限制单连接多通道，已开启独立窗口（需完成短信验证）' : `正在连接堡垒机 ${formatEndpoint(bastion)}...`),
+    keepalive: {
+      enabled: keepaliveEnabled.value,
+      intervalSec: keepaliveIntervalSec.value,
+      count: 0,
+      lastAt: '',
+      lastStatus: '',
+      logs: []
+    }
+  })
+  activeSessionId.value = res.sessionId
+  showRawGateShell.value = false
+  await mountTerminalForActiveSession(res.sessionId)
+  if (res.mux) {
+    appStore.toast('已复用主堡垒机通道打开新窗口（免二次短信）', 'success')
+  } else if (res.muxFallback) {
+    appStore.toast('堡垒机限制单连接并发通道，已为你新建独立窗口进行认证', 'info')
+  }
+}
+
+async function handleOpenAssetInNewTab(asset) {
+  if (!asset) return
+  const res = await electronAPI?.openBastionTab?.(toPlain(asset), {})
+  if (!res?.success) {
+    appStore.toast(res?.error || `新窗口打开 ${asset.name} 失败`, 'error')
+    return
+  }
+  const bId = asset.bastionId || selectedBastionId.value
+  sessionOutputBuffers.set(res.sessionId, '')
+  upsertSessionById(res.sessionId, {
+    connectionId: bId,
+    bastionConnectionId: bId,
+    title: asset.name || selectedBastion.value?.name || 'GateShell',
+    target: res.target || formatEndpoint(selectedBastion.value),
+    type: 'ssh',
+    isMuxChild: Boolean(res.mux),
+    status: res.mux ? 'connected' : 'connecting',
+    bastionState: res.bastionState || 'authenticating',
+    currentAsset: null,
+    pendingAsset: { ...asset },
+    authFailedAsset: null,
+    bastionConnectedAt: Date.now(),
+    message: res.mux
+      ? `已复用堡垒机通道，正在进入 ${asset.name}...`
+      : (res.muxFallback ? `堡垒机限制单连接多通道，已新建独立窗口准备进入 ${asset.name}...` : `正在连接堡垒机以进入 ${asset.name}...`),
+    keepalive: {
+      enabled: keepaliveEnabled.value,
+      intervalSec: keepaliveIntervalSec.value,
+      count: 0,
+      lastAt: '',
+      lastStatus: '',
+      logs: []
+    }
+  })
+  activeSessionId.value = res.sessionId
+  showRawGateShell.value = false
+  await mountTerminalForActiveSession(res.sessionId)
+  if (res.mux) {
+    appStore.toast(`已免短信新开窗口进入 ${asset.name}`, 'success')
+  } else if (res.muxFallback) {
+    appStore.toast(`堡垒机限制单连接并发通道，已新建独立窗口连接 ${asset.name}`, 'info')
+  }
+}
+
+async function handleSwitchInCurrentTab(asset) {
+  if (!asset) return
+  const session = activeSession.value
+  if (!session || session.status === 'closed' || session.status === 'error') {
+    await handleEnterAsset(asset)
+    return
+  }
+  const res = await electronAPI?.switchSshBastionAsset?.(
+    session.sessionId,
+    toPlain(asset),
+    { autoExitCurrent: true }
+  )
+  if (!res?.success) {
+    appStore.toast(res?.error || '切换资产失败', 'error')
+    return
+  }
+  upsertSessionById(session.sessionId, {
+    pendingAsset: { ...asset },
+    authFailedAsset: null
+  })
+  showRawGateShell.value = false
+  appStore.toast(`正在当前窗口切换到 ${asset.name}...`, 'success')
+  focusTerminal(session.sessionId)
 }
 
 async function handleEnterAsset(asset) {
   if (!asset) return
-  if (isCurrentActiveAsset(asset)) {
-    focusTerminal()
+  // 如果这台机器已经在某个打开的标签页里，直接切到那个窗口！
+  const openedTab = findOpenTabForAsset(asset)
+  if (openedTab) {
+    await selectBastionTab(openedTab.sessionId)
     return
   }
 
   const session = activeSession.value
   if (session && session.status !== 'closed' && session.status !== 'error') {
-    const res = await electronAPI?.switchSshBastionAsset?.(
-      session.sessionId,
-      toPlain(asset),
-      { autoExitCurrent: true }
-    )
-    if (!res?.success) {
-      appStore.toast(res?.error || '切换资产失败', 'error')
+    // 如果当前窗口已经进入了一台其他机器，自动新开一个窗口进入这台机器，保留当前窗口不动！
+    if (getSessionState(session) === 'in-asset' && session.currentAsset) {
+      await handleOpenAssetInNewTab(asset)
       return
     }
-    upsertBastionSession(selectedBastionId.value, {
-      pendingAsset: { ...asset }
-    })
-    appStore.toast(`正在通过 GateShell 进入 ${asset.name}...`, 'success')
-    focusTerminal()
+    // 当前窗口处于 GateShell 菜单待命，直接在当前窗口进入
+    await handleSwitchInCurrentTab(asset)
     return
   }
 
@@ -1756,16 +2242,18 @@ async function handleEnterAsset(asset) {
   const bId = asset.bastionId || selectedBastionId.value
   if (!res.reused) {
     sessionOutputBuffers.set(res.sessionId, '')
-    upsertBastionSession(bId, {
-      sessionId: res.sessionId,
+    upsertSessionById(res.sessionId, {
       connectionId: bId,
+      bastionConnectionId: bId,
       title: selectedBastion.value?.name || 'GateShell',
       target: res.target || formatEndpoint(selectedBastion.value),
       type: 'ssh',
+      isMuxChild: false,
       status: 'connecting',
       bastionState: res.bastionState || 'authenticating',
       currentAsset: null,
       pendingAsset: { ...asset },
+      authFailedAsset: null,
       bastionConnectedAt: Date.now(),
       message: `正在激活 GateShell，通过短信验证后将自动进入 ${asset.name}...`,
       keepalive: {
@@ -1777,8 +2265,10 @@ async function handleEnterAsset(asset) {
         logs: []
       }
     })
+    activeSessionId.value = res.sessionId
   } else {
     await syncActiveBastionSessions()
+    if (res.sessionId) activeSessionId.value = res.sessionId
   }
   await mountTerminalForActiveSession()
 }
@@ -1810,13 +2300,7 @@ async function handleSendManualTotp() {
 async function handleDisconnectSession() {
   const session = activeSession.value
   if (!session) return
-  await electronAPI?.disconnectSshSession?.(session.sessionId)
-  const next = { ...bastionSessions.value }
-  delete next[selectedBastionId.value]
-  bastionSessions.value = next
-  sessionOutputBuffers.delete(session.sessionId)
-  disposeTerminal()
-  appStore.toast('已断开 GateShell 会话', 'info')
+  await handleCloseTab(session.sessionId)
 }
 
 async function handleKeepaliveConfigChange() {
@@ -1827,7 +2311,7 @@ async function handleKeepaliveConfigChange() {
     intervalSec: keepaliveIntervalSec.value
   })
   if (res?.success && res.keepalive) {
-    upsertBastionSession(selectedBastionId.value, { keepalive: res.keepalive })
+    upsertSessionById(session.sessionId, { keepalive: res.keepalive })
   }
 }
 
@@ -1840,7 +2324,7 @@ async function handleManualKeepalive() {
     return
   }
   if (res.keepalive) {
-    upsertBastionSession(selectedBastionId.value, { keepalive: res.keepalive })
+    upsertSessionById(session.sessionId, { keepalive: res.keepalive })
   }
   appStore.toast('已执行保活并记录日志', 'success')
 }
@@ -1850,7 +2334,7 @@ async function handleClearKeepaliveLogs() {
   if (!session) return
   const res = await electronAPI?.clearBastionKeepaliveLogs?.(session.sessionId)
   if (res?.success && res.keepalive) {
-    upsertBastionSession(selectedBastionId.value, { keepalive: res.keepalive })
+    upsertSessionById(session.sessionId, { keepalive: res.keepalive })
   }
 }
 
@@ -1863,6 +2347,8 @@ async function copySessionId() {
 
 function openMfaDialogFromPayload(payload, fallbackTitle = '堡垒机认证') {
   if (!payload?.challengeId) return
+  const wasSubmitting = Boolean(mfaDialog.value.visible && mfaDialog.value.submitting && mfaDialog.value.sessionId === String(payload.sessionId || ''))
+  const isRetry = Boolean(payload.isRetry || wasSubmitting)
   mfaDialog.value = {
     visible: true,
     challengeId: String(payload.challengeId || ''),
@@ -1871,7 +2357,11 @@ function openMfaDialogFromPayload(payload, fallbackTitle = '堡垒机认证') {
     prompt: String(payload.prompt || '请输入验证码'),
     title: String(payload.title || fallbackTitle || '堡垒机认证'),
     code: '',
-    expiresAt: payload.expiresAt || (Date.now() + (Number(payload.timeoutMs) || 180000))
+    expiresAt: payload.expiresAt || (Date.now() + (Number(payload.timeoutMs) || 180000)),
+    submitting: false,
+    errorText: isRetry ? '验证码错误或已失效，请重新输入最新收到的验证码' : '',
+    needsReconnect: false,
+    reconnecting: false
   }
   nextTick(() => {
     mfaInputRef.value?.focus?.()
@@ -1902,28 +2392,91 @@ function closeLocalMfaDialog() {
     prompt: '',
     title: '',
     code: '',
-    expiresAt: 0
+    expiresAt: 0,
+    submitting: false,
+    errorText: '',
+    needsReconnect: false,
+    reconnecting: false
   }
 }
 
 async function submitMfaDialog() {
+  if (mfaDialog.value.submitting || mfaDialog.value.reconnecting) return
   const challengeId = mfaDialog.value.challengeId
   const code = String(mfaDialog.value.code || '').trim()
   if (!challengeId) {
-    closeLocalMfaDialog()
+    mfaDialog.value.needsReconnect = true
+    mfaDialog.value.errorText = '当前验证会话已过期，请点击「重新发起认证」'
     return
   }
   if (!code) {
-    appStore.toast('请输入验证码', 'warning')
+    mfaDialog.value.errorText = '请输入验证码后再提交'
+    nextTick(() => mfaInputRef.value?.focus?.())
     return
   }
+  // 保持弹窗打开并进入验证中状态：校验通过后再自动关闭；如验证码错误则直接保留弹窗允许重输！
+  mfaDialog.value.submitting = true
+  mfaDialog.value.errorText = ''
   const res = await electronAPI?.submitSshMfaCode?.(challengeId, code, { canceled: false })
-  closeLocalMfaDialog()
   if (!res?.success) {
-    appStore.toast(res?.error || '提交验证码失败', 'error')
+    mfaDialog.value.submitting = false
+    mfaDialog.value.code = ''
+    mfaDialog.value.needsReconnect = true
+    mfaDialog.value.challengeId = ''
+    mfaDialog.value.errorText = `${res?.error || '提交验证码失败'}，请点击「重新发起认证」后重新输入`
+  }
+}
+
+async function retryMfaReconnect() {
+  if (mfaDialog.value.reconnecting) return
+  const prevSid = mfaDialog.value.sessionId
+  mfaDialog.value.reconnecting = true
+  mfaDialog.value.needsReconnect = false
+  mfaDialog.value.submitting = false
+  mfaDialog.value.code = ''
+  mfaDialog.value.challengeId = ''
+  mfaDialog.value.errorText = ''
+
+  try {
+    if (prevSid) {
+      await electronAPI?.disconnectSshSession?.(prevSid)
+      removeSessionById(prevSid)
+    }
+    if (currentBastionTabs.value.length > 0) {
+      await handleOpenNewBlankTab()
+    } else {
+      await activateGateShell(false)
+    }
+    const cur = activeSession.value
+    if (cur?.sessionId) {
+      mfaDialog.value.sessionId = cur.sessionId
+    }
+  } catch (err) {
+    mfaDialog.value.reconnecting = false
+    mfaDialog.value.needsReconnect = true
+    mfaDialog.value.errorText = err?.message || '重新连接失败，请重试'
+  }
+}
+
+async function handleSyncBastionAssets() {
+  const session = activeSession.value
+  if (!session || syncingAssets.value) return
+  if (activeSessionState.value !== 'gateshell-menu') {
+    appStore.toast('请先返回 GateShell 菜单后再拉取资产列表', 'warning')
     return
   }
-  focusTerminal()
+  syncingAssets.value = true
+  try {
+    const res = await electronAPI?.syncBastionAssets?.(session.sessionId)
+    if (!res?.success) {
+      appStore.toast(res?.error || '从 GateShell 拉取资产失败', 'error')
+      return
+    }
+    await loadAllData()
+    appStore.toast(res.message || `已拉取 ${res.discoveredCount || 0} 台机器`, 'success')
+  } finally {
+    syncingAssets.value = false
+  }
 }
 
 async function cancelMfaDialog() {
@@ -1949,13 +2502,15 @@ function bindSessionEvents() {
         kind: payload.kind || 'sms',
         prompt: String(payload.prompt || '请输入验证码'),
         title: String(payload.title || '堡垒机认证'),
+        isRetry: Boolean(payload.isRetry),
         expiresAt: Date.now() + (Number(payload.timeoutMs) || 180000)
       }
       openMfaDialogFromPayload(mfaInfo, payload.title)
       const matched = findSessionBySessionId(payload.sessionId)
       if (matched) {
         selectedBastionId.value = matched.bastionConnectionId
-        upsertBastionSession(matched.bastionConnectionId, {
+        activeSessionId.value = matched.sessionId
+        upsertSessionById(matched.sessionId, {
           bastionState: payload.kind === 'sms' ? 'waiting-sms' : matched.bastionState,
           pendingMfa: mfaInfo
         })
@@ -1966,12 +2521,37 @@ function bindSessionEvents() {
     }
 
     if (payload.type === 'mfa-dismiss') {
-      if (!payload.challengeId || mfaDialog.value.challengeId === payload.challengeId) {
-        closeLocalMfaDialog()
+      const reason = String(payload.reason || '')
+      const matchesDialog = !payload.challengeId || mfaDialog.value.challengeId === payload.challengeId || mfaDialog.value.sessionId === payload.sessionId
+      if (matchesDialog && mfaDialog.value.visible) {
+        if (reason === 'auth-succeeded' || reason === 'gateshell-ready' || reason === 'canceled') {
+          closeLocalMfaDialog()
+        } else if (reason === 'timeout') {
+          mfaDialog.value.submitting = false
+          mfaDialog.value.needsReconnect = true
+          mfaDialog.value.challengeId = ''
+          mfaDialog.value.code = ''
+          mfaDialog.value.errorText = '本次验证码等待已超时，请点击「重新发起认证」后重新输入'
+        } else if (reason === 'closed' && !mfaDialog.value.reconnecting) {
+          mfaDialog.value.submitting = false
+          mfaDialog.value.needsReconnect = true
+          mfaDialog.value.challengeId = ''
+          mfaDialog.value.code = ''
+          mfaDialog.value.errorText = '验证码校验未通过或连接已关闭，请点击「重新发起认证」后重新输入'
+        }
+        // reason === 'submitted' 时故意不关闭弹窗，等待服务端返回成功或重试提示
       }
       const matched = findSessionBySessionId(payload.sessionId)
-      if (matched) {
-        upsertBastionSession(matched.bastionConnectionId, { pendingMfa: null })
+      if (matched && reason !== 'submitted') {
+        upsertSessionById(matched.sessionId, { pendingMfa: null })
+      }
+      return
+    }
+
+    if (payload.type === 'bastion-assets-synced') {
+      await loadAllData()
+      if (payload.message) {
+        appStore.toast(payload.message, 'success')
       }
       return
     }
@@ -1988,45 +2568,76 @@ function bindSessionEvents() {
     }
 
     if (!session) return
-    const bId = session.bastionConnectionId
+    const sid = session.sessionId
+    const ctrl = terminalControllers.get(sid)
 
     if (payload.type === 'data') {
       const chunk = payload.data || ''
-      appendOutputBuffer(payload.sessionId, chunk)
-      if (terminalController && mountedSessionId === payload.sessionId) {
-        terminalController.terminal.write(chunk)
+      appendOutputBuffer(sid, chunk)
+      if (ctrl) {
+        ctrl.terminal.write(chunk)
       }
       return
     }
 
     if (payload.type === 'notice') {
       if (payload.message) {
-        const line = `\r\n[TodoX] ${payload.message}\r\n`
-        appendOutputBuffer(payload.sessionId, line)
-        if (terminalController && mountedSessionId === payload.sessionId) {
-          terminalController.terminal.writeln(`\r\n[TodoX] ${payload.message}`)
+        const stateNow = session.bastionState || ''
+        if (stateNow === 'authenticating' || stateNow === 'waiting-sms' || stateNow === 'error' || stateNow === 'closed') {
+          const line = `\r\n[TodoX] ${payload.message}\r\n`
+          appendOutputBuffer(sid, line)
+          if (ctrl) {
+            ctrl.terminal.writeln(`\r\n[TodoX] ${payload.message}`)
+          }
         }
-        upsertBastionSession(bId, { message: payload.message })
+        upsertSessionById(sid, { message: payload.message })
+        if (payload.level === 'warning' || payload.level === 'error') {
+          appStore.toast(payload.message, payload.level)
+        }
       }
       return
     }
 
     if (payload.type === 'status') {
-      upsertBastionSession(bId, {
+      if (payload.status === 'connected' && mfaDialog.value.visible && mfaDialog.value.sessionId === sid) {
+        closeLocalMfaDialog()
+      } else if (payload.status === 'error' && mfaDialog.value.visible && mfaDialog.value.sessionId === sid && !mfaDialog.value.reconnecting) {
+        mfaDialog.value.submitting = false
+        mfaDialog.value.needsReconnect = true
+        mfaDialog.value.challengeId = ''
+        mfaDialog.value.code = ''
+        mfaDialog.value.errorText = `验证码校验失败（${payload.message || '认证未通过'}），请点击「重新发起认证」后重新输入`
+      }
+      upsertSessionById(sid, {
         status: payload.status || session.status,
         message: payload.message || session.message
       })
-      if (payload.message && terminalController && mountedSessionId === payload.sessionId) {
-        terminalController.terminal.writeln(`[TodoX] ${payload.message}`)
+      if (payload.message && ctrl) {
+        const stateNow = session.bastionState || ''
+        if (stateNow !== 'gateshell-menu' && stateNow !== 'switching-asset') {
+          ctrl.terminal.writeln(`[TodoX] ${payload.message}`)
+        }
       }
       return
     }
 
     if (payload.type === 'bastion-state') {
-      upsertBastionSession(bId, {
-        bastionState: payload.bastionState || session.bastionState,
+      const nextState = payload.bastionState || session.bastionState
+      if ((nextState === 'gateshell-menu' || nextState === 'in-asset') && mfaDialog.value.visible && mfaDialog.value.sessionId === sid) {
+        closeLocalMfaDialog()
+      }
+      if (nextState === 'in-asset' && activeSession.value?.sessionId === sid) {
+        showRawGateShell.value = false
+        nextTick(() => {
+          void fitTerminal(sid)
+          focusTerminal(sid)
+        })
+      }
+      upsertSessionById(sid, {
+        bastionState: nextState,
         currentAsset: payload.currentAsset || null,
         pendingAsset: payload.pendingAsset || null,
+        authFailedAsset: payload.authFailed ? (payload.authFailedAsset || null) : (nextState === 'in-asset' || nextState === 'switching-asset' ? null : (payload.authFailedAsset || null)),
         message: payload.message || session.message,
         bastionConnectedAt: session.bastionConnectedAt || Date.now()
       })
@@ -2034,20 +2645,20 @@ function bindSessionEvents() {
     }
 
     if (payload.type === 'keepalive-log') {
-      const prevKa = session.keepalive || { enabled: true, intervalSec: 180, count: 0, lastAt: '', lastStatus: '', logs: [] }
+      const prevKa = session.keepalive || { enabled: true, intervalSec: 60, count: 0, lastAt: '', lastStatus: '', logs: [] }
       const nextLogs = payload.record
         ? [...(prevKa.logs || []).slice(-119), payload.record]
         : (prevKa.logs || [])
-      upsertBastionSession(bId, {
+      upsertSessionById(sid, {
         keepalive: {
           ...prevKa,
           ...(payload.keepalive || {}),
           logs: nextLogs
         }
       })
-      if (bId === selectedBastionId.value && payload.keepalive) {
+      if (activeSession.value?.sessionId === sid && payload.keepalive) {
         keepaliveEnabled.value = Boolean(payload.keepalive.enabled)
-        keepaliveIntervalSec.value = Number(payload.keepalive.intervalSec) || 180
+        keepaliveIntervalSec.value = Number(payload.keepalive.intervalSec) || 60
       }
       return
     }
@@ -2063,10 +2674,19 @@ function bindSessionEvents() {
     }
 
     if (payload.type === 'closed') {
-      if (terminalController && mountedSessionId === payload.sessionId) {
-        terminalController.terminal.writeln('\r\n[TodoX] GateShell 会话已断开')
+      if (mfaDialog.value.visible && mfaDialog.value.sessionId === sid && !mfaDialog.value.reconnecting) {
+        mfaDialog.value.submitting = false
+        mfaDialog.value.needsReconnect = true
+        mfaDialog.value.challengeId = ''
+        mfaDialog.value.code = ''
+        if (!mfaDialog.value.errorText) {
+          mfaDialog.value.errorText = '验证码校验未通过，堡垒机已断开本次握手；请点击「重新发起认证」后重新输入'
+        }
       }
-      upsertBastionSession(bId, {
+      if (ctrl) {
+        ctrl.terminal.writeln('\r\n[TodoX] GateShell 会话已断开')
+      }
+      upsertSessionById(sid, {
         status: 'closed',
         bastionState: 'closed',
         currentAsset: null,
@@ -2160,22 +2780,26 @@ async function deleteCurrentBastion() {
 // 单个资产编辑
 function openAssetEditor(asset) {
   assetDraft.value = createAssetDraft(asset)
+  showAssetDraftPwd.value = false
   showAssetDialog.value = true
 }
 
 function closeAssetEditor() {
   showAssetDialog.value = false
+  showAssetDraftPwd.value = false
 }
 
-async function saveAsset() {
+async function saveAsset(enterAfterSave = false) {
   const d = assetDraft.value
   if (!String(d.name || '').trim() || !String(d.assetName || '').trim()) {
     appStore.toast('请填写机器别名和 GateShell 完整资产名', 'warning')
     return
   }
   const now = new Date().toISOString()
+  const savedId = d.id || `ssh_asset_${generateId()}`
   const payload = {
     ...d,
+    id: savedId,
     host: String(d.host || d.assetName).trim(),
     bastionId: d.bastionId || selectedBastionId.value,
     connectionType: 'bastion-asset',
@@ -2187,9 +2811,9 @@ async function saveAsset() {
       appStore.toast(res?.error || '更新失败', 'error')
       return
     }
-    appStore.toast('机器配置已更新', 'success')
+    appStore.toast('机器配置与密码已保存', 'success')
   } else {
-    const res = await electronAPI.addSshConnection(toPlain({ ...payload, id: `ssh_asset_${generateId()}`, createdAt: now, updatedAt: now }))
+    const res = await electronAPI.addSshConnection(toPlain({ ...payload, createdAt: now, updatedAt: now }))
     if (!res?.success) {
       appStore.toast(res?.error || '创建失败', 'error')
       return
@@ -2198,6 +2822,14 @@ async function saveAsset() {
   }
   closeAssetEditor()
   await loadAllData()
+
+  if (enterAfterSave && isGateShellActivated.value) {
+    const refreshed = currentBastionAssets.value.find(a => a.id === savedId)
+    if (refreshed) {
+      showRawGateShell.value = false
+      await handleEnterAsset(refreshed)
+    }
+  }
 }
 
 async function handleDeleteAsset(asset) {
@@ -2287,6 +2919,8 @@ async function handleConfirmImport() {
 watch(selectedBastionId, async (val) => {
   localStorage.setItem('bastion-selected-id', val || '')
   activeFilterChip.value = 'all'
+  const firstTab = currentBastionTabs.value[0]
+  activeSessionId.value = firstTab?.sessionId || ''
   const cur = activeSession.value
   if (cur?.keepalive) {
     keepaliveEnabled.value = Boolean(cur.keepalive.enabled)
@@ -2299,9 +2933,12 @@ watch(selectedBastionId, async (val) => {
 })
 
 watch(themeMode, () => {
-  if (terminalController?.terminal) {
-    terminalController.terminal.options.theme = getTerminalTheme()
-  }
+  const nextTheme = getTerminalTheme()
+  terminalControllers.forEach((ctrl) => {
+    if (ctrl?.terminal) {
+      ctrl.terminal.options.theme = nextTheme
+    }
+  })
 })
 
 watch(uploadTargetDir, (val) => {
@@ -2719,6 +3356,12 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
+.bastion-panel-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .bastion-panel-title {
   font-size: 13px;
   font-weight: 700;
@@ -2909,6 +3552,22 @@ onBeforeUnmount(() => {
   color: #ffffff;
 }
 
+.asset-state-badge.opened {
+  background: #0d9488;
+  color: #ffffff;
+}
+
+.asset-pwd-badge {
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--bp-border-strong);
+  background: var(--bp-input);
+  color: var(--bp-accent);
+  font-size: 10px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
 .asset-card-actions {
   display: flex;
   align-items: center;
@@ -3062,6 +3721,123 @@ onBeforeUnmount(() => {
   flex-direction: column;
 }
 
+.bastion-tabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--bp-border);
+  background: var(--bp-panel);
+}
+
+.bastion-tabs-scroll {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  min-width: 0;
+  flex: 1;
+}
+
+.bastion-tab-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--bp-border);
+  background: var(--bp-card);
+  color: var(--bp-muted);
+  font-size: 12px;
+  cursor: pointer;
+  flex-shrink: 0;
+  max-width: 220px;
+}
+
+.bastion-tab-item:hover {
+  border-color: var(--bp-border-strong);
+  color: var(--bp-strong);
+}
+
+.bastion-tab-item.active {
+  border-color: var(--bp-accent);
+  background: var(--bp-input);
+  color: var(--bp-strong);
+  font-weight: 600;
+}
+
+.bastion-tab-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--bp-muted);
+  flex-shrink: 0;
+}
+
+.bastion-tab-dot[data-state='in-asset'] {
+  background: #22c55e;
+}
+
+.bastion-tab-dot[data-state='gateshell-menu'] {
+  background: #14b8a6;
+}
+
+.bastion-tab-dot[data-state='switching-asset'],
+.bastion-tab-dot[data-state='authenticating'] {
+  background: #3b82f6;
+}
+
+.bastion-tab-dot[data-state='waiting-sms'] {
+  background: #f59e0b;
+}
+
+.bastion-tab-dot[data-state='error'],
+.bastion-tab-dot[data-state='inactive'] {
+  background: #ef4444;
+}
+
+.bastion-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bastion-tab-mux {
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--bp-panel);
+  border: 1px solid var(--bp-border-strong);
+  color: var(--bp-accent);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.bastion-tab-close {
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--bp-muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.bastion-tab-close:hover {
+  background: var(--bp-danger);
+  color: #ffffff;
+}
+
+.bastion-new-tab-btn {
+  flex-shrink: 0;
+}
+
 .bastion-terminal-bar {
   display: flex;
   align-items: center;
@@ -3210,6 +3986,94 @@ onBeforeUnmount(() => {
   border: 2px dashed var(--bp-accent);
   background: var(--bp-panel);
   pointer-events: none;
+}
+
+.bastion-tui-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 15;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bp-panel);
+}
+
+.tui-mask-card {
+  max-width: 480px;
+  width: 100%;
+  padding: 22px 24px;
+  border-radius: 12px;
+  border: 1px solid var(--bp-border-strong);
+  background: var(--bp-card);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tui-mask-card.warning {
+  border-color: var(--bp-danger);
+}
+
+.tui-mask-badge {
+  align-self: flex-start;
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--bp-border-strong);
+  background: var(--bp-input);
+  color: var(--bp-accent);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.tui-mask-badge.ready {
+  border-color: var(--bp-green);
+  color: #4ade80;
+}
+
+.bastion-page[data-theme='light'] .tui-mask-badge.ready {
+  color: #15803d;
+}
+
+.tui-mask-badge.waiting {
+  border-color: var(--bp-amber);
+  color: #f59e0b;
+}
+
+.tui-mask-badge.warning {
+  border-color: var(--bp-danger);
+  color: #f87171;
+}
+
+.bastion-page[data-theme='light'] .tui-mask-badge.warning {
+  color: #dc2626;
+}
+
+.tui-mask-card h3 {
+  margin: 0;
+  font-size: 16px;
+  color: var(--bp-strong);
+}
+
+.tui-mask-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--bp-muted);
+}
+
+.tui-mask-desc .mono {
+  font-family: Consolas, "Courier New", monospace;
+  color: var(--bp-text);
+}
+
+.tui-mask-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
 }
 
 .bastion-drop-card {
@@ -3755,6 +4619,31 @@ onBeforeUnmount(() => {
 .b-mfa-countdown {
   font-size: 12px;
   color: var(--bp-muted);
+}
+
+.b-mfa-error {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--bp-danger);
+  background: var(--bp-card);
+  color: #f87171;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.bastion-page[data-theme='light'] .b-mfa-error {
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+.b-mfa-status-info {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--bp-accent);
+  background: var(--bp-card);
+  color: var(--bp-accent);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .b-import-file-bar {
