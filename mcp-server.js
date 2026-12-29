@@ -103,6 +103,32 @@ function buildToolDefinitions() {
             type: 'string',
             description: '可选：备注说明'
           },
+          connectionType: {
+            type: 'string',
+            enum: ['direct', 'bastion', 'bastion-asset'],
+            description: '可选：连接类型（direct=直连服务器，bastion=交互式堡垒机，bastion-asset=堡垒机下属资产）'
+          },
+          bastionType: {
+            type: 'string',
+            enum: ['gateshell'],
+            description: '可选：堡垒机协议类型，默认 gateshell'
+          },
+          bastionId: {
+            type: 'string',
+            description: '可选：当 connectionType 为 bastion-asset 时，所属堡垒机的连接 ID'
+          },
+          assetName: {
+            type: 'string',
+            description: '可选：堡垒机资产在 GateShell 列表中的完整资产名（如 V_CU_JF_SQZC_CA_I_ZETA_OTH_1）'
+          },
+          totpSecret: {
+            type: 'string',
+            description: '可选：堡垒机 TOTP 密钥（支持 Base32/Base64/Raw 或 otpauth:// URI，加密存储）'
+          },
+          assetPassword: {
+            type: 'string',
+            description: '可选：堡垒机默认目标资产密码（加密存储）'
+          },
           connectNow: {
             type: 'boolean',
             description: '可选：保存后是否立即连接并打开终端 Tab（默认 false）'
@@ -179,10 +205,47 @@ function buildToolDefinitions() {
     },
     {
       name: 'ssh_list_sessions',
-      description: '列出当前 TodoX 中已打开的所有 SSH2 终端会话（含用户在界面手动打开的会话与 MCP 打开的会话）。',
+      description: '列出当前 TodoX 中已打开的所有 SSH 终端会话（包含 SSH2、原生 SSH 及堡垒机会话，含用户在界面手动打开的会话与 MCP 打开的会话）。',
       inputSchema: {
         type: 'object',
         properties: {}
+      }
+    },
+    {
+      name: 'ssh_bastion_switch_asset',
+      description: '在已认证登录的堡垒机（GateShell）会话中复用当前连接切换目标资产或返回 GateShell 菜单，避免重新认证消耗短信验证码。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          sessionId: {
+            type: 'string',
+            description: '可选：目标堡垒机会话 ID（若当前仅有一个已连接堡垒机会话可省略）'
+          },
+          connectionId: {
+            type: 'string',
+            description: '可选：已保存的堡垒机资产连接 ID'
+          },
+          query: {
+            type: 'string',
+            description: '可选：按资产别名、完整资产名或 IP 匹配已保存的堡垒机资产'
+          },
+          assetName: {
+            type: 'string',
+            description: '可选：直接指定 GateShell 中的完整资产名进行搜索进入'
+          },
+          returnToMenu: {
+            type: 'boolean',
+            description: '可选：为 true 时从当前资产退出并返回 GateShell 菜单'
+          },
+          autoExitCurrent: {
+            type: 'boolean',
+            description: '可选：若当前正处于另一台资产内，是否自动发送 exit 退回菜单后再切换（默认 true）'
+          },
+          waitMs: {
+            type: 'integer',
+            description: '可选：发起切换后等待的状态同步时间（毫秒），默认 1800'
+          }
+        }
       }
     },
     {
@@ -516,6 +579,13 @@ function createTodoXMcpServer(deps) {
       case 'ssh_terminal_read': {
         recordActivity(toolName, `读取终端输出: ${args.sessionId || args.query || ''}`);
         const result = await deps.terminalRead(args);
+        return formatJsonResult(result);
+      }
+      case 'ssh_bastion_switch_asset': {
+        recordActivity(toolName, args.returnToMenu
+          ? '堡垒机返回 GateShell 菜单'
+          : `堡垒机切换资产: ${args.query || args.assetName || args.connectionId || ''}`);
+        const result = await deps.switchBastionAsset(args);
         return formatJsonResult(result);
       }
       case 'ssh_upload_file': {

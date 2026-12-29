@@ -3,7 +3,7 @@ const path = require('path');
 const fs = require('fs');
 
 // 当前数据库版本
-const DATABASE_VERSION = 15;
+const DATABASE_VERSION = 16;
 
 class TodoXDatabase {
   constructor(dbPath) {
@@ -209,6 +209,13 @@ class TodoXDatabase {
         password TEXT,
         remote_command TEXT,
         note TEXT,
+        connection_type TEXT DEFAULT 'direct',
+        bastion_type TEXT DEFAULT 'gateshell',
+        bastion_id TEXT,
+        asset_name TEXT,
+        totp_secret TEXT,
+        totp_config TEXT,
+        asset_password TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         last_connected_at TEXT
@@ -294,6 +301,32 @@ class TodoXDatabase {
 
     // 修复旧库中密码本表结构不完整的问题
     this.ensurePasswordVaultSchema();
+    this.ensureSshConnectionsSchema();
+  }
+
+  /**
+   * 验证并补全 SSH 连接表堡垒机相关字段
+   */
+  ensureSshConnectionsSchema() {
+    const tableInfo = this.db.prepare('PRAGMA table_info(ssh_connections)').all();
+    const columnNames = tableInfo.map(col => col.name);
+    if (columnNames.length === 0) return;
+
+    const additions = [
+      ['connection_type', "ALTER TABLE ssh_connections ADD COLUMN connection_type TEXT DEFAULT 'direct';"],
+      ['bastion_type', "ALTER TABLE ssh_connections ADD COLUMN bastion_type TEXT DEFAULT 'gateshell';"],
+      ['bastion_id', 'ALTER TABLE ssh_connections ADD COLUMN bastion_id TEXT;'],
+      ['asset_name', 'ALTER TABLE ssh_connections ADD COLUMN asset_name TEXT;'],
+      ['totp_secret', 'ALTER TABLE ssh_connections ADD COLUMN totp_secret TEXT;'],
+      ['totp_config', 'ALTER TABLE ssh_connections ADD COLUMN totp_config TEXT;'],
+      ['asset_password', 'ALTER TABLE ssh_connections ADD COLUMN asset_password TEXT;']
+    ];
+
+    for (const [colName, sql] of additions) {
+      if (!columnNames.includes(colName)) {
+        this.db.exec(sql);
+      }
+    }
   }
 
   /**
@@ -1415,6 +1448,13 @@ class TodoXDatabase {
       password: connection.password || '',
       remoteCommand: connection.remote_command || '',
       note: connection.note || '',
+      connectionType: connection.connection_type || 'direct',
+      bastionType: connection.bastion_type || 'gateshell',
+      bastionId: connection.bastion_id || '',
+      assetName: connection.asset_name || '',
+      totpSecret: connection.totp_secret || '',
+      totpConfig: connection.totp_config || '',
+      assetPassword: connection.asset_password || '',
       createdAt: connection.created_at,
       updatedAt: connection.updated_at,
       lastConnectedAt: connection.last_connected_at || ''
@@ -1443,6 +1483,13 @@ class TodoXDatabase {
       password: connection.password || '',
       remoteCommand: connection.remote_command || '',
       note: connection.note || '',
+      connectionType: connection.connection_type || 'direct',
+      bastionType: connection.bastion_type || 'gateshell',
+      bastionId: connection.bastion_id || '',
+      assetName: connection.asset_name || '',
+      totpSecret: connection.totp_secret || '',
+      totpConfig: connection.totp_config || '',
+      assetPassword: connection.asset_password || '',
       createdAt: connection.created_at,
       updatedAt: connection.updated_at,
       lastConnectedAt: connection.last_connected_at || ''
@@ -1457,10 +1504,16 @@ class TodoXDatabase {
     const stmt = this.db.prepare(`
       INSERT INTO ssh_connections (
         id, name, host, port, username, proxy_type, proxy_host, proxy_port, proxy_username, private_key_path, password,
-        remote_command, note, created_at, updated_at, last_connected_at
+        remote_command, note, connection_type, bastion_type, bastion_id, asset_name, totp_secret, totp_config, asset_password,
+        created_at, updated_at, last_connected_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
+
+    const totpConfigRaw = connection.totpConfig !== undefined ? connection.totpConfig : connection.totp_config;
+    const serializedTotpConfig = totpConfigRaw && typeof totpConfigRaw === 'object'
+      ? JSON.stringify(totpConfigRaw)
+      : (totpConfigRaw ? String(totpConfigRaw) : null);
 
     stmt.run(
       String(connection.id),
@@ -1476,6 +1529,13 @@ class TodoXDatabase {
       connection.password || null,
       connection.remoteCommand || connection.remote_command || null,
       connection.note || null,
+      connection.connectionType || connection.connection_type || 'direct',
+      connection.bastionType || connection.bastion_type || 'gateshell',
+      connection.bastionId || connection.bastion_id || null,
+      connection.assetName || connection.asset_name || null,
+      connection.totpSecret || connection.totp_secret || null,
+      serializedTotpConfig,
+      connection.assetPassword || connection.asset_password || null,
       createdAt,
       new Date().toISOString(),
       connection.lastConnectedAt || connection.last_connected_at || null
@@ -1540,6 +1600,35 @@ class TodoXDatabase {
     if (updates.note !== undefined) {
       fields.push('note = ?');
       values.push(updates.note || null);
+    }
+    if (updates.connectionType !== undefined || updates.connection_type !== undefined) {
+      fields.push('connection_type = ?');
+      values.push(updates.connectionType || updates.connection_type || 'direct');
+    }
+    if (updates.bastionType !== undefined || updates.bastion_type !== undefined) {
+      fields.push('bastion_type = ?');
+      values.push(updates.bastionType || updates.bastion_type || 'gateshell');
+    }
+    if (updates.bastionId !== undefined || updates.bastion_id !== undefined) {
+      fields.push('bastion_id = ?');
+      values.push(updates.bastionId || updates.bastion_id || null);
+    }
+    if (updates.assetName !== undefined || updates.asset_name !== undefined) {
+      fields.push('asset_name = ?');
+      values.push(updates.assetName || updates.asset_name || null);
+    }
+    if (updates.totpSecret !== undefined || updates.totp_secret !== undefined) {
+      fields.push('totp_secret = ?');
+      values.push(updates.totpSecret || updates.totp_secret || null);
+    }
+    if (updates.totpConfig !== undefined || updates.totp_config !== undefined) {
+      const rawCfg = updates.totpConfig !== undefined ? updates.totpConfig : updates.totp_config;
+      fields.push('totp_config = ?');
+      values.push(rawCfg && typeof rawCfg === 'object' ? JSON.stringify(rawCfg) : (rawCfg ? String(rawCfg) : null));
+    }
+    if (updates.assetPassword !== undefined || updates.asset_password !== undefined) {
+      fields.push('asset_password = ?');
+      values.push(updates.assetPassword || updates.asset_password || null);
     }
     if (updates.lastConnectedAt !== undefined || updates.last_connected_at !== undefined) {
       fields.push('last_connected_at = ?');
@@ -2284,6 +2373,12 @@ class TodoXDatabase {
           this.db.exec('ALTER TABLE password_entries ADD COLUMN totp_secret TEXT;');
           console.log('✓ 已为 password_entries 表添加 totp_secret 字段');
         }
+      },
+
+      // 版本 16 - SSH 连接器支持堡垒机（GateShell / TOTP / 资产关联）
+      16: function() {
+        this.ensureSshConnectionsSchema();
+        console.log('✓ 已为 ssh_connections 表补充堡垒机与 MFA 字段');
       },
 
       // 未来的迁移函数在这里添加...

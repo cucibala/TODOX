@@ -17,6 +17,7 @@
         </button>
         <button class="ssh-btn" @click="toggleTheme">{{ themeMode === 'dark' ? '浅色' : '深色' }}</button>
         <button class="ssh-btn" @click="loadConnections">刷新</button>
+        <button class="ssh-btn" @click="openImportAssetsDialog">导入资产</button>
         <button class="ssh-btn" @click="createCmdTab">新建 CMD</button>
         <button class="ssh-btn primary" @click="handleCreateConnection">新建连接</button>
       </div>
@@ -163,26 +164,62 @@
                   @drop.prevent="handleItemDrop(group, connection.id)"
                 >
                   <div class="ssh-connection-line">
+                    <span
+                      v-if="group.itemType === 'ssh' && connection.connectionType === 'bastion'"
+                      class="ssh-conn-badge bastion"
+                    >堡垒机</span>
+                    <span
+                      v-else-if="group.itemType === 'ssh' && connection.connectionType === 'bastion-asset'"
+                      class="ssh-conn-badge asset"
+                    >资产</span>
                     <span class="ssh-connection-name compact">{{ connection.name }}</span>
                     <span class="ssh-connection-target compact">{{ group.itemType === 'ssh' ? formatTarget(connection) : connection.path }}</span>
                     <div class="ssh-connection-actions-inline">
                       <template v-if="group.itemType === 'ssh'">
-                        <button
-                          class="ssh-plain-icon-btn ssh-connect-icon-btn"
-                          title="原生 SSH 连接"
-                          aria-label="原生 SSH 连接"
-                          @click.stop="connectNativeSession(connection)"
-                        >
-                          <img :src="connectIcon" alt="" />
-                        </button>
-                        <button
-                          class="ssh-inline-action-btn"
-                          title="SSH2 兼容模式，适合代理、上传下载和兼容性兜底"
-                          aria-label="SSH2 兼容模式"
-                          @click.stop="connectEmbeddedSession(connection)"
-                        >
-                          SSH2
-                        </button>
+                        <template v-if="connection.connectionType === 'bastion-asset'">
+                          <button
+                            class="ssh-inline-action-btn bastion-go-btn"
+                            title="复用或启动堡垒机会话并自动进入该资产"
+                            @click.stop="connectBastionOrAsset(connection)"
+                          >
+                            进入
+                          </button>
+                        </template>
+                        <template v-else-if="connection.connectionType === 'bastion'">
+                          <button
+                            class="ssh-inline-action-btn bastion-go-btn"
+                            title="通过 SSH2 交互认证连接堡垒机（自动填密码+TOTP，SMS 弹窗输入）"
+                            @click.stop="connectBastionOrAsset(connection)"
+                          >
+                            登录
+                          </button>
+                          <button
+                            class="ssh-plain-icon-btn ssh-connect-icon-btn"
+                            title="原生 SSH 连接堡垒机"
+                            aria-label="原生 SSH 连接堡垒机"
+                            @click.stop="connectNativeSession(connection)"
+                          >
+                            <img :src="connectIcon" alt="" />
+                          </button>
+                        </template>
+                        <template v-else>
+                          <button
+                            class="ssh-plain-icon-btn ssh-connect-icon-btn"
+                            title="原生 SSH 连接"
+                            aria-label="原生 SSH 连接"
+                            @click.stop="connectNativeSession(connection)"
+                          >
+                            <img :src="connectIcon" alt="" />
+                          </button>
+                          <button
+                            class="ssh-inline-action-btn"
+                            title="SSH2 兼容模式，适合代理、上传下载和兼容性兜底"
+                            aria-label="SSH2 兼容模式"
+                            @click.stop="connectEmbeddedSession(connection)"
+                          >
+                            SSH2
+                          </button>
+                        </template>
                       </template>
                       <button
                         v-else
@@ -255,7 +292,7 @@
               >
                 保存 CMD
               </button>
-              <template v-if="activeSession?.type === 'ssh'">
+              <template v-if="activeSession?.type === 'ssh' && !activeSession?.isBastion">
                 <button
                   class="ssh-btn mini"
                   :disabled="!canUploadToActiveSession"
@@ -274,7 +311,48 @@
             </div>
           </div>
 
-          <div v-if="activeSession?.type === 'ssh'" class="ssh-upload-target-bar">
+          <div v-if="activeSession?.isBastion" class="ssh-bastion-bar">
+            <span class="ssh-bastion-state-pill" :data-state="activeSession.bastionState || 'authenticating'">
+              {{ formatBastionStateLabel(activeSession) }}
+            </span>
+            <select
+              v-model="quickSwitchAssetId"
+              class="ssh-select ssh-bastion-asset-select"
+              :disabled="activeBastionAssets.length === 0"
+            >
+              <option value="">{{ activeBastionAssets.length ? '选择目标资产快速切换...' : '该堡垒机暂无关联资产' }}</option>
+              <option
+                v-for="asset in activeBastionAssets"
+                :key="asset.id"
+                :value="asset.id"
+              >
+                {{ asset.name }} ({{ asset.host || asset.assetName }})
+              </option>
+            </select>
+            <button
+              class="ssh-btn mini primary"
+              :disabled="!quickSwitchAssetId"
+              @click="handleQuickSwitchBastionAsset"
+            >
+              切换资产
+            </button>
+            <button
+              class="ssh-btn mini"
+              title="从当前目标机器 exit 返回 GateShell 列表"
+              @click="handleReturnBastionMenu"
+            >
+              返回菜单
+            </button>
+            <button
+              class="ssh-btn mini"
+              title="手动生成并发送当前 TOTP 验证码"
+              @click="handleSendManualTotp"
+            >
+              发送 TOTP
+            </button>
+          </div>
+
+          <div v-else-if="activeSession?.type === 'ssh'" class="ssh-upload-target-bar">
             <span class="ssh-upload-target-label">上传目录</span>
             <input
               v-model="uploadDirDraft"
@@ -576,6 +654,33 @@
           <button class="ssh-dialog-close" @click="closeConnectionEditor">×</button>
         </div>
 
+        <div class="ssh-conn-type-switch">
+          <button
+            type="button"
+            class="ssh-type-pill"
+            :class="{ active: editorDraft.connectionType === 'direct' }"
+            @click="editorDraft.connectionType = 'direct'"
+          >
+            普通直连
+          </button>
+          <button
+            type="button"
+            class="ssh-type-pill"
+            :class="{ active: editorDraft.connectionType === 'bastion' }"
+            @click="editorDraft.connectionType = 'bastion'"
+          >
+            堡垒机 (GateShell)
+          </button>
+          <button
+            type="button"
+            class="ssh-type-pill"
+            :class="{ active: editorDraft.connectionType === 'bastion-asset' }"
+            @click="editorDraft.connectionType = 'bastion-asset'"
+          >
+            堡垒机资产
+          </button>
+        </div>
+
         <div class="ssh-form-grid">
           <label class="ssh-field">
             <span>名称</span>
@@ -591,8 +696,12 @@
           </label>
 
           <label class="ssh-field">
-            <span>主机</span>
-            <input v-model="editorDraft.host" type="text" placeholder="10.0.0.8 / host.example.com" />
+            <span>{{ editorDraft.connectionType === 'bastion-asset' ? '资产 IP / 标识' : '主机' }}</span>
+            <input
+              v-model="editorDraft.host"
+              type="text"
+              :placeholder="editorDraft.connectionType === 'bastion-asset' ? '192.198.231.68（可选标识）' : '10.0.0.8 / host.example.com'"
+            />
           </label>
 
           <label class="ssh-field">
@@ -606,7 +715,106 @@
           </label>
         </div>
 
-        <label class="ssh-field">
+        <template v-if="editorDraft.connectionType === 'bastion-asset'">
+          <div class="ssh-form-grid">
+            <label class="ssh-field">
+              <span>所属堡垒机</span>
+              <select v-model="editorDraft.bastionId" class="ssh-select">
+                <option value="">请选择所属堡垒机</option>
+                <option v-for="b in bastionConnections" :key="b.id" :value="b.id">
+                  {{ b.name }} ({{ formatTarget(b) }})
+                </option>
+              </select>
+            </label>
+
+            <label class="ssh-field">
+              <span>GateShell 完整资产名 (asset_name)</span>
+              <input v-model="editorDraft.assetName" type="text" placeholder="例如：V_CU_JF_SQZC_CA_I_ZETA_OTH_1" />
+            </label>
+          </div>
+        </template>
+
+        <template v-if="editorDraft.connectionType === 'bastion'">
+          <div class="ssh-bastion-config-box">
+            <div class="ssh-bastion-config-title">堡垒机 MFA 与默认资产凭据</div>
+            <div class="ssh-field">
+              <span>TOTP 密钥（支持 Base32 / Base64 / otpauth:// 链接）</span>
+              <div class="ssh-inline-field">
+                <input
+                  v-model="editorDraft.totpSecret"
+                  :type="showEditorTotpSecret ? 'text' : 'password'"
+                  autocomplete="off"
+                  placeholder="填写身份验证器导出的 Base32 密钥或 otpauth:// URI"
+                />
+                <button
+                  type="button"
+                  class="ssh-btn mini"
+                  :disabled="!editorDraft.totpSecret"
+                  @click="showEditorTotpSecret = !showEditorTotpSecret"
+                >
+                  {{ showEditorTotpSecret ? '隐藏' : '显示' }}
+                </button>
+              </div>
+            </div>
+
+            <div v-if="totpPreview.code || totpPreview.error" class="ssh-totp-preview-bar">
+              <template v-if="totpPreview.code">
+                <span class="ssh-totp-preview-label">当前动态码核对：</span>
+                <strong class="ssh-totp-preview-code">{{ totpPreview.code }}</strong>
+                <span class="ssh-totp-preview-ttl">剩余 {{ totpPreview.remainingSeconds }}s</span>
+              </template>
+              <span v-else class="ssh-totp-preview-error">{{ totpPreview.error }}</span>
+            </div>
+
+            <div class="ssh-form-grid">
+              <label class="ssh-field">
+                <span>TOTP 编码</span>
+                <select v-model="editorDraft.totpConfig.encoding" class="ssh-select">
+                  <option value="base32">Base32（标准）</option>
+                  <option value="base64">Base64</option>
+                  <option value="raw">Raw</option>
+                  <option value="auto">自动识别</option>
+                </select>
+              </label>
+
+              <label class="ssh-field">
+                <span>TOTP 算法</span>
+                <select v-model="editorDraft.totpConfig.algorithm" class="ssh-select">
+                  <option value="sha1">SHA1（标准）</option>
+                  <option value="sha256">SHA256</option>
+                  <option value="sha512">SHA512</option>
+                </select>
+              </label>
+
+              <label class="ssh-field">
+                <span>最小剩余有效期（秒）</span>
+                <input v-model.number="editorDraft.totpConfig.minValidity" type="number" min="0" max="25" placeholder="10" />
+              </label>
+            </div>
+
+            <div class="ssh-field">
+              <span>目标资产默认密码（堡垒机未托管目标密码时自动填入）</span>
+              <div class="ssh-inline-field">
+                <input
+                  v-model="editorDraft.assetPassword"
+                  :type="showEditorAssetPassword ? 'text' : 'password'"
+                  autocomplete="off"
+                  placeholder="可选；下属资产单独填写密码时优先用资产自己的密码"
+                />
+                <button
+                  type="button"
+                  class="ssh-btn mini"
+                  :disabled="!editorDraft.assetPassword"
+                  @click="showEditorAssetPassword = !showEditorAssetPassword"
+                >
+                  {{ showEditorAssetPassword ? '隐藏' : '显示' }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </template>
+
+        <label v-if="editorDraft.connectionType === 'direct'" class="ssh-field">
           <span>私钥路径</span>
           <div class="ssh-inline-field">
             <input v-model="editorDraft.privateKeyPath" type="text" placeholder="C:\Users\me\.ssh\id_ed25519" />
@@ -644,7 +852,7 @@
           </div>
         </div>
 
-        <div class="ssh-form-grid auth-grid">
+        <div class="ssh-form-grid auth-grid" v-if="editorDraft.connectionType !== 'bastion-asset'">
           <label class="ssh-field">
             <span>代理类型</span>
             <select v-model="editorDraft.proxyType" class="ssh-select">
@@ -669,7 +877,7 @@
           </label>
         </div>
 
-        <label class="ssh-field">
+        <label v-if="editorDraft.connectionType === 'direct'" class="ssh-field">
           <span>登录后命令</span>
           <textarea v-model="editorDraft.remoteCommand" rows="2" placeholder="例如：tmux attach || tmux"></textarea>
         </label>
@@ -681,8 +889,17 @@
 
         <div class="ssh-editor-actions">
           <button class="ssh-btn primary" @click="handleSaveConnection">保存</button>
-          <button class="ssh-btn" @click="handleSaveAndConnect">保存并连接</button>
-          <button class="ssh-btn" @click="handleSaveAndConnectEmbedded">保存并 SSH2 连接</button>
+          <template v-if="editorDraft.connectionType === 'bastion-asset'">
+            <button class="ssh-btn" @click="handleSaveAndConnectEmbedded">保存并进入资产</button>
+          </template>
+          <template v-else-if="editorDraft.connectionType === 'bastion'">
+            <button class="ssh-btn" @click="handleSaveAndConnectEmbedded">保存并登录堡垒机</button>
+            <button class="ssh-btn" @click="handleSaveAndConnect">保存并原生登录</button>
+          </template>
+          <template v-else>
+            <button class="ssh-btn" @click="handleSaveAndConnect">保存并连接</button>
+            <button class="ssh-btn" @click="handleSaveAndConnectEmbedded">保存并 SSH2 连接</button>
+          </template>
           <button class="ssh-btn" @click="closeConnectionEditor">取消</button>
         </div>
       </div>
@@ -768,6 +985,171 @@
         </div>
       </div>
     </div>
+
+    <div
+      v-if="mfaDialog.visible"
+      class="ssh-dialog-overlay ssh-mfa-overlay"
+    >
+      <div class="ssh-dialog small ssh-mfa-dialog">
+        <div class="ssh-dialog-head">
+          <div>
+            <div class="editor-title">{{ mfaDialogTitle }}</div>
+            <div class="editor-target">{{ mfaDialog.title }}</div>
+          </div>
+          <button class="ssh-dialog-close" @click="cancelMfaDialog">×</button>
+        </div>
+
+        <div class="ssh-mfa-prompt-box">
+          <span class="ssh-mfa-kind-tag" :data-kind="mfaDialog.kind">{{ mfaDialogKindTag }}</span>
+          <div class="ssh-mfa-prompt-text">{{ mfaDialog.prompt }}</div>
+          <div v-if="mfaRemainingSeconds > 0" class="ssh-mfa-countdown">
+            请在 {{ mfaRemainingSeconds }} 秒内完成输入，认证成功后将复用当前 GateShell 会话。
+          </div>
+        </div>
+
+        <label class="ssh-field">
+          <span>{{ mfaDialog.kind === 'password' ? '密码' : '验证码' }}</span>
+          <input
+            ref="mfaInputRef"
+            v-model="mfaDialog.code"
+            :type="mfaDialog.kind === 'password' ? 'password' : 'text'"
+            autocomplete="one-time-code"
+            :placeholder="mfaDialog.kind === 'sms' ? '输入收到的 6 位短信验证码' : '请输入验证码'"
+            @keyup.enter="submitMfaDialog"
+          />
+        </label>
+
+        <div class="ssh-editor-actions">
+          <button class="ssh-btn primary" @click="submitMfaDialog">提交验证</button>
+          <button class="ssh-btn" @click="cancelMfaDialog">取消</button>
+        </div>
+      </div>
+    </div>
+
+    <div
+      v-if="showImportDialog"
+      class="ssh-dialog-overlay"
+      @pointerdown.self="armOverlayClose('importAssets')"
+      @pointerup.self="handleOverlayPointerUp('importAssets', closeImportAssetsDialog)"
+    >
+      <div class="ssh-dialog ssh-import-dialog">
+        <div class="ssh-dialog-head">
+          <div>
+            <div class="editor-title">导入堡垒机资产清单 (hosts.tsv)</div>
+            <div class="editor-target">兼容 SHCA config/hosts.tsv（列：alias / asset_name / host / port / user / note）</div>
+          </div>
+          <button class="ssh-dialog-close" @click="closeImportAssetsDialog">×</button>
+        </div>
+
+        <div class="ssh-import-file-bar">
+          <button class="ssh-btn primary" @click="handlePickHostsTsvFile">选择 hosts.tsv 文件</button>
+          <span class="ssh-import-file-meta">
+            {{ importDraft.fileName ? `${importDraft.fileName}（已解析 ${importDraft.assets.length} 台资产）` : '尚未选择文件' }}
+          </span>
+        </div>
+
+        <div class="ssh-import-section">
+          <div class="ssh-import-mode-row">
+            <label class="ssh-radio-label">
+              <input v-model="importDraft.createBastion" type="radio" :value="false" />
+              <span>关联已有堡垒机</span>
+            </label>
+            <label class="ssh-radio-label">
+              <input v-model="importDraft.createBastion" type="radio" :value="true" />
+              <span>同时新建堡垒机</span>
+            </label>
+          </div>
+
+          <div v-if="!importDraft.createBastion" class="ssh-form-grid">
+            <label class="ssh-field">
+              <span>选择堡垒机</span>
+              <select v-model="importDraft.bastionId" class="ssh-select">
+                <option value="">请选择已有堡垒机</option>
+                <option v-for="b in bastionConnections" :key="b.id" :value="b.id">
+                  {{ b.name }} ({{ formatTarget(b) }})
+                </option>
+              </select>
+            </label>
+
+            <label class="ssh-field">
+              <span>导入到分组（可填新分组名）</span>
+              <input v-model="importDraft.groupName" type="text" placeholder="例如：SHCA" />
+            </label>
+          </div>
+
+          <div v-else class="ssh-bastion-config-box">
+            <div class="ssh-form-grid">
+              <label class="ssh-field">
+                <span>堡垒机名称</span>
+                <input v-model="importDraft.newBastion.name" type="text" placeholder="例如：SHCA 堡垒机" />
+              </label>
+              <label class="ssh-field">
+                <span>导入到分组</span>
+                <input v-model="importDraft.groupName" type="text" placeholder="例如：SHCA" />
+              </label>
+              <label class="ssh-field">
+                <span>堡垒机主机</span>
+                <input v-model="importDraft.newBastion.host" type="text" placeholder="例如：169.98.160.211" />
+              </label>
+              <label class="ssh-field">
+                <span>端口</span>
+                <input v-model.number="importDraft.newBastion.port" type="number" min="1" max="65535" placeholder="60022" />
+              </label>
+              <label class="ssh-field">
+                <span>用户名</span>
+                <input v-model="importDraft.newBastion.username" type="text" placeholder="堡垒机账号" />
+              </label>
+              <label class="ssh-field">
+                <span>堡垒机密码</span>
+                <input v-model="importDraft.newBastion.password" type="password" placeholder="堡垒机登录密码" />
+              </label>
+            </div>
+            <div class="ssh-form-grid">
+              <label class="ssh-field">
+                <span>TOTP 密钥 (Base32)</span>
+                <input v-model="importDraft.newBastion.totpSecret" type="password" placeholder="Base32 密钥或 otpauth://" />
+              </label>
+              <label class="ssh-field">
+                <span>目标资产默认密码</span>
+                <input v-model="importDraft.newBastion.assetPassword" type="password" placeholder="可选，未托管时自动填入" />
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="importDraft.assets.length > 0" class="ssh-import-preview-wrap">
+          <div class="ssh-import-preview-head">
+            <span>别名</span>
+            <span>资产名 (asset_name)</span>
+            <span>IP</span>
+            <span>备注</span>
+          </div>
+          <div class="ssh-import-preview-list">
+            <div
+              v-for="(item, idx) in importDraft.assets"
+              :key="`${item.assetName}-${idx}`"
+              class="ssh-import-preview-row"
+            >
+              <span class="ssh-import-cell strong">{{ item.alias }}</span>
+              <span class="ssh-import-cell mono" :title="item.assetName">{{ item.assetName }}</span>
+              <span class="ssh-import-cell mono">{{ item.host }}</span>
+              <span class="ssh-import-cell muted" :title="item.note">{{ item.note || '-' }}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="ssh-editor-actions">
+          <button
+            class="ssh-btn primary"
+            :disabled="importDraft.importing || importDraft.assets.length === 0"
+            @click="handleConfirmImportAssets"
+          >
+            {{ importDraft.importing ? '正在导入...' : `导入 ${importDraft.assets.length} 台资产` }}
+          </button>
+          <button class="ssh-btn" @click="closeImportAssetsDialog">取消</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -808,6 +1190,30 @@ const showEditorDialog = ref(false)
 const editingConnectionId = ref('')
 const editorDraft = ref(createDraft())
 const showEditorPassword = ref(false)
+const showEditorTotpSecret = ref(false)
+const showEditorAssetPassword = ref(false)
+const totpPreview = ref({
+  code: '',
+  remainingSeconds: 0,
+  error: ''
+})
+const quickSwitchAssetId = ref('')
+const mfaInputRef = ref(null)
+const mfaDialog = ref({
+  visible: false,
+  challengeId: '',
+  sessionId: '',
+  kind: 'sms',
+  prompt: '',
+  title: '',
+  code: '',
+  expiresAt: 0
+})
+const mfaNowMs = ref(Date.now())
+let mfaCountdownTimer = null
+let totpPreviewTimer = null
+const showImportDialog = ref(false)
+const importDraft = ref(createImportDraft())
 const showSaveCmdDialog = ref(false)
 const cmdBookmarkDraft = ref({
   id: '',
@@ -825,7 +1231,8 @@ const overlayCloseArmed = ref({
   saveCmd: false,
   download: false,
   editor: false,
-  mcp: false
+  mcp: false,
+  importAssets: false
 })
 
 const showMcpDialog = ref(false)
@@ -881,7 +1288,7 @@ const filteredConnections = computed(() => {
   if (!query) return connections.value
 
   return connections.value.filter((connection) => {
-    return [connection.name, connection.host, connection.username, connection.note]
+    return [connection.name, connection.assetName, connection.host, connection.username, connection.note]
       .filter(Boolean)
       .some(value => String(value).toLowerCase().includes(query))
   })
@@ -962,8 +1369,37 @@ const activeSession = computed(() => {
   return sessionTabs.value.find(item => item.sessionId === activeSessionId.value) || null
 })
 
+const bastionConnections = computed(() => {
+  return connections.value.filter(item => item.connectionType === 'bastion')
+})
+
+const activeBastionAssets = computed(() => {
+  const bastionId = activeSession.value?.bastionConnectionId || ''
+  if (!bastionId) return []
+  return connections.value.filter(item => item.connectionType === 'bastion-asset' && item.bastionId === bastionId)
+})
+
+const mfaDialogTitle = computed(() => {
+  if (mfaDialog.value.kind === 'sms') return '堡垒机短信验证码 (SMS)'
+  if (mfaDialog.value.kind === 'totp') return '堡垒机动态验证码 (TOTP)'
+  if (mfaDialog.value.kind === 'password') return '输入 SSH 登录密码'
+  return 'SSH 交互式身份验证'
+})
+
+const mfaDialogKindTag = computed(() => {
+  if (mfaDialog.value.kind === 'sms') return 'SMS 短信验证'
+  if (mfaDialog.value.kind === 'totp') return 'TOTP 动态码'
+  if (mfaDialog.value.kind === 'password') return '密码认证'
+  return '交互验证'
+})
+
+const mfaRemainingSeconds = computed(() => {
+  if (!mfaDialog.value.visible || !mfaDialog.value.expiresAt) return 0
+  return Math.max(0, Math.ceil((mfaDialog.value.expiresAt - mfaNowMs.value) / 1000))
+})
+
 const canUploadToActiveSession = computed(() => {
-  return activeSession.value?.type === 'ssh' && activeSession.value?.status === 'connected'
+  return activeSession.value?.type === 'ssh' && !activeSession.value?.isBastion && activeSession.value?.status === 'connected'
 })
 
 const hasRunningMcpExec = computed(() => {
@@ -1051,11 +1487,58 @@ const activeSessionStatusText = computed(() => {
   return activeSession.value.message || activeSession.value.statusLabel
 })
 
+function createDefaultTotpConfig(source = null) {
+  let parsed = source
+  if (typeof parsed === 'string') {
+    try {
+      parsed = parsed.trim() ? JSON.parse(parsed) : {}
+    } catch (error) {
+      parsed = {}
+    }
+  }
+  const cfg = parsed && typeof parsed === 'object' ? parsed : {}
+  return {
+    digits: Number.parseInt(cfg.digits, 10) || 6,
+    period: Number.parseInt(cfg.period, 10) || 30,
+    algorithm: String(cfg.algorithm || 'sha1').trim().toLowerCase() || 'sha1',
+    encoding: String(cfg.encoding || 'base32').trim().toLowerCase() || 'base32',
+    minValidity: Number.isFinite(Number(cfg.minValidity)) ? Number(cfg.minValidity) : 10
+  }
+}
+
+function createImportDraft() {
+  return {
+    filePath: '',
+    fileName: '',
+    assets: [],
+    createBastion: false,
+    bastionId: '',
+    groupName: 'SHCA',
+    importing: false,
+    newBastion: {
+      name: 'SHCA 堡垒机',
+      host: '',
+      port: 60022,
+      username: '',
+      password: '',
+      totpSecret: '',
+      assetPassword: ''
+    }
+  }
+}
+
 function createDraft(connection = null) {
   return {
     id: connection?.id || '',
     name: connection?.name || '',
     groupId: connection?.groupId || '',
+    connectionType: connection?.connectionType || 'direct',
+    bastionType: connection?.bastionType || 'gateshell',
+    bastionId: connection?.bastionId || '',
+    assetName: connection?.assetName || '',
+    totpSecret: connection?.totpSecret || '',
+    totpConfig: createDefaultTotpConfig(connection?.totpConfig),
+    assetPassword: connection?.assetPassword || '',
     host: connection?.host || '',
     port: connection?.port ?? 22,
     username: connection?.username || '',
@@ -1078,6 +1561,17 @@ function normalizeConnection(connection) {
   return {
     id: String(connection.id || ''),
     name: String(connection.name || '').trim(),
+    connectionType: ['direct', 'bastion', 'bastion-asset'].includes(String(connection.connectionType || connection.connection_type || 'direct'))
+      ? String(connection.connectionType || connection.connection_type || 'direct')
+      : 'direct',
+    bastionType: String(connection.bastionType || connection.bastion_type || 'gateshell').trim() || 'gateshell',
+    bastionId: String(connection.bastionId || connection.bastion_id || '').trim(),
+    assetName: String(connection.assetName || connection.asset_name || '').trim(),
+    totpSecret: String(connection.totpSecret || connection.totp_secret || '').trim(),
+    totpConfig: createDefaultTotpConfig(connection.totpConfig ?? connection.totp_config),
+    assetPassword: connection.assetPassword === undefined || connection.assetPassword === null
+      ? String(connection.asset_password || '')
+      : String(connection.assetPassword),
     host: String(connection.host || '').trim(),
     port: clampNumber(parseInt(connection.port, 10) || 22, 1, 65535),
     username: String(connection.username || '').trim(),
@@ -1199,7 +1693,19 @@ function buildSavePayload(source, options = {}) {
     appStore.toast('请填写连接名称', 'warning')
     return null
   }
-  if (!normalized.host) {
+  if (normalized.connectionType === 'bastion-asset') {
+    if (!normalized.bastionId) {
+      appStore.toast('请选择所属堡垒机', 'warning')
+      return null
+    }
+    if (!normalized.assetName) {
+      appStore.toast('请填写堡垒机资产名 (asset_name)', 'warning')
+      return null
+    }
+    if (!normalized.host) {
+      normalized.host = normalized.assetName
+    }
+  } else if (!normalized.host) {
     appStore.toast('请填写主机地址', 'warning')
     return null
   }
@@ -1387,6 +1893,7 @@ function resetOverlayCloseState() {
   overlayCloseArmed.value.download = false
   overlayCloseArmed.value.editor = false
   overlayCloseArmed.value.mcp = false
+  overlayCloseArmed.value.importAssets = false
 }
 
 function armOverlayClose(key) {
@@ -2262,6 +2769,9 @@ function resetSelection() {
 function handleCreateConnection() {
   editingConnectionId.value = ''
   editorDraft.value = createDraft()
+  showEditorTotpSecret.value = false
+  showEditorAssetPassword.value = false
+  startTotpPreviewLoop()
   showEditorPassword.value = false
   showEditorDialog.value = true
 }
@@ -2275,14 +2785,20 @@ function openConnectionEditor(connection) {
     groupId: connectionGroupMap.value[connection.id] || ''
   })
   showEditorPassword.value = false
+  showEditorTotpSecret.value = false
+  showEditorAssetPassword.value = false
   showEditorDialog.value = true
+  startTotpPreviewLoop()
 }
 
 function closeConnectionEditor() {
+  stopTotpPreviewLoop()
   resetOverlayCloseState()
   showEditorDialog.value = false
   editingConnectionId.value = ''
   showEditorPassword.value = false
+  showEditorTotpSecret.value = false
+  showEditorAssetPassword.value = false
 }
 
 function toggleEditorPasswordVisibility() {
@@ -2616,6 +3132,66 @@ function applySessionEvent(payload) {
 
   const controller = terminalControllers.get(payload.sessionId)
 
+  if (payload.type === 'mfa-prompt') {
+    if (payload.sessionId && getSessionTab(payload.sessionId)) {
+      activeSessionId.value = payload.sessionId
+    }
+    mfaDialog.value = {
+      visible: true,
+      challengeId: String(payload.challengeId || ''),
+      sessionId: String(payload.sessionId || ''),
+      kind: payload.kind || 'sms',
+      prompt: String(payload.prompt || '请输入验证码'),
+      title: String(payload.title || tab?.title || 'SSH 身份验证'),
+      code: '',
+      expiresAt: Date.now() + (Number(payload.timeoutMs) || 180000)
+    }
+    mfaNowMs.value = Date.now()
+    if (mfaCountdownTimer) clearInterval(mfaCountdownTimer)
+    mfaCountdownTimer = setInterval(() => {
+      mfaNowMs.value = Date.now()
+    }, 1000)
+    nextTick(() => {
+      mfaInputRef.value?.focus?.()
+    })
+    return
+  }
+
+  if (payload.type === 'mfa-dismiss') {
+    if (!payload.challengeId || mfaDialog.value.challengeId === payload.challengeId) {
+      closeLocalMfaDialog()
+    }
+    return
+  }
+
+  if (payload.type === 'notice') {
+    if (payload.message && controller?.terminal) {
+      controller.terminal.writeln(`\r\n[TodoX] ${payload.message}`)
+    }
+    if (payload.message) {
+      tab.message = payload.message
+    }
+    return
+  }
+
+  if (payload.type === 'bastion-state') {
+    tab.isBastion = true
+    if (payload.bastionConnectionId) {
+      tab.bastionConnectionId = payload.bastionConnectionId
+    }
+    tab.bastionState = payload.bastionState || tab.bastionState
+    tab.currentAsset = payload.currentAsset || null
+    if (payload.message) {
+      tab.message = payload.message
+    }
+    const baseTitle = tab.bastionBaseTitle || tab.title
+    tab.bastionBaseTitle = baseTitle
+    tab.title = tab.currentAsset?.name
+      ? `${baseTitle} · ${tab.currentAsset.name}`
+      : baseTitle
+    return
+  }
+
   if (payload.type === 'status') {
     tab.status = payload.status || tab.status
     tab.statusLabel = getStatusLabel(tab.status)
@@ -2895,32 +3471,61 @@ async function connectEmbeddedSession(connection, options = {}) {
   const payload = buildSessionPayload(connection)
   if (!payload) return
 
-  if (!payload.privateKeyPath && !payload.password) {
+  const isBastionFlow = payload.connectionType === 'bastion' || payload.connectionType === 'bastion-asset'
+  if (!isBastionFlow && !payload.privateKeyPath && !payload.password) {
     appStore.toast('SSH2 连接需要先配置密码或私钥', 'warning')
     return
   }
 
-  const result = await electronAPI.connectSshSession(payload)
+  const result = await electronAPI.connectSshSession(toPlainData(payload), options.forceNew ? { forceNew: true } : {})
   if (!result?.success) {
     appStore.toast(result?.error || options.errorMessage || 'SSH2 连接失败', 'error')
     return
   }
 
+  if (result.reused) {
+    let existingTab = getSessionTab(result.sessionId)
+    if (!existingTab) {
+      await syncActiveSessionsFromMain({ activateSessionId: result.sessionId })
+      existingTab = getSessionTab(result.sessionId)
+    }
+    if (existingTab) {
+      activeSessionId.value = existingTab.sessionId
+    }
+    const switchedName = result.switched?.assetTitle || (payload.connectionType === 'bastion-asset' ? payload.name : '')
+    appStore.toast(
+      switchedName ? `已复用堡垒机会话，正在切换至 ${switchedName}` : '已切换到当前存活的堡垒机会话',
+      'success'
+    )
+    await nextTick()
+    await fitActiveTerminal()
+    focusActiveTerminal()
+    return
+  }
+
   const isProxyConnection = payload.proxyType === 'socks5'
+  const baseTitle = result.title || payload.name || payload.host
   const tab = {
     sessionId: result.sessionId,
     connectionId: result.connectionId || payload.id || '',
-    title: payload.name || payload.host,
-    target: formatTarget(payload, true),
+    title: baseTitle,
+    bastionBaseTitle: baseTitle,
+    target: result.target || formatTarget(payload, true),
     type: 'ssh',
+    isBastion: Boolean(result.isBastion || isBastionFlow),
+    bastionConnectionId: result.bastionConnectionId || (payload.connectionType === 'bastion' ? payload.id : payload.bastionId || ''),
+    bastionState: result.bastionState || (isBastionFlow ? 'authenticating' : ''),
+    currentAsset: result.currentAsset || null,
     status: 'connecting',
     statusLabel: getStatusLabel('connecting'),
     homeDir: '',
     terminalCwd: '',
     customUploadDir: '',
-    message: options.message || (isProxyConnection
-      ? `正在通过 SOCKS5 代理连接 ${formatTarget(payload, true)}...`
-      : `正在通过 SSH2 兼容模式连接 ${formatTarget(payload, true)}...`)
+    message: options.message || (isBastionFlow
+      ? `正在连接堡垒机 ${result.target || baseTitle}...`
+      : (isProxyConnection
+        ? `正在通过 SOCKS5 代理连接 ${formatTarget(payload, true)}...`
+        : `正在通过 SSH2 兼容模式连接 ${formatTarget(payload, true)}...`))
   }
 
   sessionTabs.value.push(tab)
@@ -2934,6 +3539,242 @@ async function connectEmbeddedSession(connection, options = {}) {
   }
   await fitActiveTerminal()
   focusActiveTerminal()
+}
+
+async function connectBastionOrAsset(connection) {
+  await connectEmbeddedSession(connection)
+}
+
+function formatBastionStateLabel(session) {
+  if (!session) return '堡垒机'
+  if (session.bastionState === 'waiting-sms') return '等待短信验证码 (SMS)'
+  if (session.bastionState === 'gateshell-menu') return 'GateShell 菜单（会话复用中）'
+  if (session.bastionState === 'switching-asset') return '正在切换目标资产...'
+  if (session.bastionState === 'in-asset') {
+    const assetLabel = session.currentAsset?.name || session.currentAsset?.assetName || '目标资产'
+    return `已进入资产：${assetLabel}`
+  }
+  if (session.bastionState === 'error') return '认证异常'
+  return '堡垒机认证中...'
+}
+
+async function handleQuickSwitchBastionAsset() {
+  if (!activeSession.value?.isBastion || !quickSwitchAssetId.value) return
+  const asset = connections.value.find(item => item.id === quickSwitchAssetId.value)
+  if (!asset) return
+
+  const result = await electronAPI?.switchSshBastionAsset?.(
+    activeSession.value.sessionId,
+    toPlainData(asset),
+    { autoExitCurrent: true }
+  )
+  if (!result?.success) {
+    appStore.toast(result?.error || '切换资产失败', 'error')
+    return
+  }
+
+  appStore.toast(`正在切换到资产：${asset.name}`, 'success')
+  focusActiveTerminal()
+}
+
+async function handleReturnBastionMenu() {
+  if (!activeSession.value?.isBastion) return
+  const result = await electronAPI?.returnSshBastionMenu?.(activeSession.value.sessionId)
+  if (!result?.success) {
+    appStore.toast(result?.error || '返回菜单失败', 'error')
+    return
+  }
+  appStore.toast('已发送退出指令返回 GateShell 菜单', 'info')
+  focusActiveTerminal()
+}
+
+async function handleSendManualTotp() {
+  if (!activeSession.value) return
+  const result = await electronAPI?.sendSshTotpCode?.(activeSession.value.sessionId)
+  if (!result?.success) {
+    appStore.toast(result?.error || '发送 TOTP 失败', 'error')
+    return
+  }
+  appStore.toast(`已发送 TOTP 动态码（剩余 ${result.remainingSeconds || 0}s）`, 'success')
+  focusActiveTerminal()
+}
+
+function closeLocalMfaDialog() {
+  if (mfaCountdownTimer) {
+    clearInterval(mfaCountdownTimer)
+    mfaCountdownTimer = null
+  }
+  mfaDialog.value = {
+    visible: false,
+    challengeId: '',
+    sessionId: '',
+    kind: 'sms',
+    prompt: '',
+    title: '',
+    code: '',
+    expiresAt: 0
+  }
+}
+
+async function submitMfaDialog() {
+  const challengeId = mfaDialog.value.challengeId
+  const code = String(mfaDialog.value.code || '').trim()
+  if (!challengeId) {
+    closeLocalMfaDialog()
+    return
+  }
+  if (!code) {
+    appStore.toast('请输入验证码', 'warning')
+    return
+  }
+
+  const result = await electronAPI?.submitSshMfaCode?.(challengeId, code, { canceled: false })
+  closeLocalMfaDialog()
+  if (!result?.success) {
+    appStore.toast(result?.error || '提交验证码失败', 'error')
+    return
+  }
+  focusActiveTerminal()
+}
+
+async function cancelMfaDialog() {
+  const challengeId = mfaDialog.value.challengeId
+  closeLocalMfaDialog()
+  if (challengeId) {
+    await electronAPI?.submitSshMfaCode?.(challengeId, '', { canceled: true })
+  }
+}
+
+async function refreshEditorTotpPreview() {
+  if (!showEditorDialog.value || editorDraft.value.connectionType !== 'bastion') {
+    totpPreview.value = { code: '', remainingSeconds: 0, error: '' }
+    return
+  }
+  const secret = String(editorDraft.value.totpSecret || '').trim()
+  if (!secret || !electronAPI?.previewSshTotp) {
+    totpPreview.value = { code: '', remainingSeconds: 0, error: '' }
+    return
+  }
+  const result = await electronAPI.previewSshTotp(secret, toPlainData(editorDraft.value.totpConfig || {}))
+  if (result?.success) {
+    totpPreview.value = {
+      code: result.code,
+      remainingSeconds: result.remainingSeconds,
+      error: ''
+    }
+  } else {
+    totpPreview.value = {
+      code: '',
+      remainingSeconds: 0,
+      error: result?.error || '密钥格式无效'
+    }
+  }
+}
+
+function startTotpPreviewLoop() {
+  stopTotpPreviewLoop()
+  void refreshEditorTotpPreview()
+  totpPreviewTimer = setInterval(() => {
+    void refreshEditorTotpPreview()
+  }, 1000)
+}
+
+function stopTotpPreviewLoop() {
+  if (totpPreviewTimer) {
+    clearInterval(totpPreviewTimer)
+    totpPreviewTimer = null
+  }
+  totpPreview.value = { code: '', remainingSeconds: 0, error: '' }
+}
+
+function openImportAssetsDialog() {
+  const defaultDraft = createImportDraft()
+  if (bastionConnections.value.length > 0) {
+    defaultDraft.createBastion = false
+    defaultDraft.bastionId = bastionConnections.value[0].id
+  } else {
+    defaultDraft.createBastion = true
+  }
+  importDraft.value = defaultDraft
+  showImportDialog.value = true
+}
+
+function closeImportAssetsDialog() {
+  resetOverlayCloseState()
+  showImportDialog.value = false
+}
+
+async function handlePickHostsTsvFile() {
+  if (!electronAPI?.selectAndParseHostsTsv) {
+    appStore.toast('当前环境不支持导入资产清单', 'warning')
+    return
+  }
+
+  const result = await electronAPI.selectAndParseHostsTsv()
+  if (result?.canceled) return
+  if (!result?.success) {
+    appStore.toast(result?.error || '读取 hosts.tsv 失败', 'error')
+    return
+  }
+
+  importDraft.value.filePath = result.filePath || ''
+  importDraft.value.fileName = result.fileName || ''
+  importDraft.value.assets = Array.isArray(result.assets) ? result.assets : []
+  if (importDraft.value.assets.length === 0) {
+    appStore.toast('未从文件中解析到有效资产条目，请检查 TSV 列格式', 'warning')
+  } else {
+    appStore.toast(`已解析 ${importDraft.value.assets.length} 台资产`, 'success')
+  }
+}
+
+async function handleConfirmImportAssets() {
+  if (!electronAPI?.importSshBastionAssets) {
+    appStore.toast('当前环境不支持导入资产', 'warning')
+    return
+  }
+
+  if (importDraft.value.assets.length === 0) {
+    appStore.toast('请先选择 hosts.tsv 文件', 'warning')
+    return
+  }
+
+  if (!importDraft.value.createBastion && !importDraft.value.bastionId) {
+    appStore.toast('请选择所属堡垒机，或切换为同时新建堡垒机', 'warning')
+    return
+  }
+
+  if (importDraft.value.createBastion) {
+    if (!String(importDraft.value.newBastion.name || '').trim() || !String(importDraft.value.newBastion.host || '').trim()) {
+      appStore.toast('请填写新建堡垒机的名称和主机地址', 'warning')
+      return
+    }
+  }
+
+  importDraft.value.importing = true
+  try {
+    const result = await electronAPI.importSshBastionAssets(toPlainData({
+      assets: importDraft.value.assets,
+      createBastion: importDraft.value.createBastion,
+      bastionId: importDraft.value.bastionId,
+      newBastion: importDraft.value.newBastion,
+      groupName: String(importDraft.value.groupName || '').trim() || 'SHCA'
+    }))
+
+    if (!result?.success) {
+      appStore.toast(result?.error || '导入资产失败', 'error')
+      return
+    }
+
+    await Promise.all([loadGroupSettings(), loadConnections()])
+    if (result.bastionId) {
+      expandGroupForConnection(result.bastionId)
+      selectConnection(result.bastionId)
+    }
+    closeImportAssetsDialog()
+    appStore.toast(`导入完成：新增 ${result.createdCount} 台，更新 ${result.updatedCount} 台资产`, 'success')
+  } finally {
+    importDraft.value.importing = false
+  }
 }
 
 async function connectNativeSession(connection) {
@@ -2953,18 +3794,42 @@ async function connectNativeSession(connection) {
     return
   }
 
-  const result = await electronAPI.connectSshNativeSession(payload)
+  const result = await electronAPI.connectSshNativeSession(toPlainData(payload))
   if (!result?.success) {
     appStore.toast(result?.error || '原生 SSH 连接失败', 'error')
     return
   }
 
+  if (result.reused) {
+    let existingTab = getSessionTab(result.sessionId)
+    if (!existingTab) {
+      await syncActiveSessionsFromMain({ activateSessionId: result.sessionId })
+      existingTab = getSessionTab(result.sessionId)
+    }
+    if (existingTab) {
+      activeSessionId.value = existingTab.sessionId
+    }
+    appStore.toast('已复用当前堡垒机会话', 'success')
+    await nextTick()
+    await fitActiveTerminal()
+    focusActiveTerminal()
+    return
+  }
+
+  const isBastionFlow = Boolean(result.isBastion || payload.connectionType === 'bastion' || payload.connectionType === 'bastion-asset')
+  const baseTitle = result.title || payload.name || payload.host
+
   const tab = {
     sessionId: result.sessionId,
     connectionId: result.connectionId || payload.id || '',
-    title: payload.name || payload.host,
-    target: formatTarget(payload, true),
+    title: baseTitle,
+    bastionBaseTitle: baseTitle,
+    target: result.target || formatTarget(payload, true),
     type: 'ssh-native',
+    isBastion: isBastionFlow,
+    bastionConnectionId: result.bastionConnectionId || (payload.connectionType === 'bastion' ? payload.id : payload.bastionId || ''),
+    bastionState: result.bastionState || (isBastionFlow ? 'authenticating' : ''),
+    currentAsset: result.currentAsset || null,
     status: 'connected',
     statusLabel: getStatusLabel('connected'),
     message: `原生 SSH 已启动：${formatTarget(payload, true)}`
@@ -3092,7 +3957,23 @@ async function handleCopyCommand(connection) {
   }
 }
 
+watch(
+  () => [
+    showEditorDialog.value,
+    editorDraft.value.connectionType,
+    editorDraft.value.totpSecret,
+    editorDraft.value.totpConfig?.encoding,
+    editorDraft.value.totpConfig?.algorithm
+  ],
+  () => {
+    if (showEditorDialog.value && editorDraft.value.connectionType === 'bastion') {
+      void refreshEditorTotpPreview()
+    }
+  }
+)
+
 watch(activeSessionId, async () => {
+  quickSwitchAssetId.value = ''
   uploadDirDraft.value = activeSession.value?.customUploadDir || ''
   await nextTick()
   await fitActiveTerminal()
@@ -3434,6 +4315,10 @@ async function syncActiveSessionsFromMain(options = {}) {
         existingTab.homeDir = remote.homeDir || existingTab.homeDir || ''
         existingTab.terminalCwd = remote.terminalCwd || existingTab.terminalCwd || ''
         existingTab.customUploadDir = remote.remoteUploadDir || existingTab.customUploadDir || ''
+        existingTab.isBastion = Boolean(remote.isBastion || existingTab.isBastion)
+        existingTab.bastionConnectionId = remote.bastionConnectionId || existingTab.bastionConnectionId || ''
+        existingTab.bastionState = remote.bastionState || existingTab.bastionState || ''
+        existingTab.currentAsset = remote.currentAsset || existingTab.currentAsset || null
         continue
       }
 
@@ -3441,9 +4326,14 @@ async function syncActiveSessionsFromMain(options = {}) {
       const tab = {
         sessionId: remote.sessionId,
         connectionId: remote.connectionId || '',
-        title: remote.title || remote.host || 'SSH',
+        title: remote.currentAsset?.name ? `${remote.title || remote.host || 'SSH'} · ${remote.currentAsset.name}` : (remote.title || remote.host || 'SSH'),
+        bastionBaseTitle: remote.title || remote.host || 'SSH',
         target: remote.target || '',
-        type: 'ssh',
+        type: remote.type || 'ssh',
+        isBastion: Boolean(remote.isBastion),
+        bastionConnectionId: remote.bastionConnectionId || '',
+        bastionState: remote.bastionState || '',
+        currentAsset: remote.currentAsset || null,
         status: remote.status || 'connected',
         statusLabel: getStatusLabel(remote.status || 'connected'),
         message: remote.message || '',
@@ -3573,6 +4463,8 @@ onBeforeUnmount(async () => {
   window.removeEventListener('pointerup', resetOverlayCloseState)
   window.removeEventListener('pointercancel', resetOverlayCloseState)
   window.removeEventListener('blur', resetOverlayCloseState)
+  stopTotpPreviewLoop()
+  closeLocalMfaDialog()
   if (activeMcpResizeCleanup) {
     activeMcpResizeCleanup()
   }
@@ -5324,5 +6216,304 @@ onBeforeUnmount(async () => {
   font-family: Consolas, "Courier New", monospace;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.ssh-conn-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+  line-height: 1.4;
+}
+
+.ssh-conn-badge.bastion {
+  background: #b45309;
+  color: #ffffff;
+}
+
+.ssh-conn-badge.asset {
+  background: #0f766e;
+  color: #ffffff;
+}
+
+.bastion-go-btn {
+  border-color: var(--ssh-accent);
+  color: var(--ssh-accent-strong);
+}
+
+.ssh-bastion-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--ssh-border-soft);
+  background: var(--ssh-item-bg);
+  flex-wrap: wrap;
+}
+
+.ssh-bastion-state-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  background: #334155;
+  color: #f8fafc;
+  flex-shrink: 0;
+}
+
+.ssh-bastion-state-pill[data-state='waiting-sms'] {
+  background: #d97706;
+  color: #ffffff;
+}
+
+.ssh-bastion-state-pill[data-state='gateshell-menu'] {
+  background: #0f766e;
+  color: #ffffff;
+}
+
+.ssh-bastion-state-pill[data-state='in-asset'] {
+  background: #15803d;
+  color: #ffffff;
+}
+
+.ssh-bastion-state-pill[data-state='switching-asset'] {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.ssh-bastion-state-pill[data-state='error'] {
+  background: #dc2626;
+  color: #ffffff;
+}
+
+.ssh-bastion-asset-select {
+  min-width: 220px;
+  max-width: 340px;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.ssh-conn-type-switch {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.ssh-type-pill {
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--ssh-border-soft);
+  background: var(--ssh-item-bg);
+  color: var(--ssh-text-main);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ssh-type-pill.active {
+  border-color: var(--ssh-accent);
+  background: var(--ssh-accent);
+  color: #ffffff;
+}
+
+.ssh-bastion-config-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  margin: 8px 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--ssh-border-soft);
+  background: var(--ssh-item-bg);
+}
+
+.ssh-bastion-config-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ssh-text-strong);
+}
+
+.ssh-totp-preview-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--ssh-border-soft);
+  background: var(--ssh-input-bg);
+  font-size: 12px;
+}
+
+.ssh-totp-preview-label {
+  color: var(--ssh-text-muted);
+}
+
+.ssh-totp-preview-code {
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 16px;
+  letter-spacing: 2px;
+  color: var(--ssh-accent-strong);
+}
+
+.ssh-totp-preview-ttl {
+  margin-left: auto;
+  color: var(--ssh-text-soft);
+}
+
+.ssh-totp-preview-error {
+  color: var(--ssh-danger);
+}
+
+.ssh-mfa-overlay {
+  z-index: 1400;
+}
+
+.ssh-mfa-prompt-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--ssh-border-soft);
+  background: var(--ssh-item-bg);
+}
+
+.ssh-mfa-kind-tag {
+  align-self: flex-start;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.ssh-mfa-kind-tag[data-kind='sms'] {
+  background: #d97706;
+}
+
+.ssh-mfa-prompt-text {
+  font-size: 13px;
+  font-family: Consolas, "Courier New", monospace;
+  color: var(--ssh-text-strong);
+  word-break: break-word;
+}
+
+.ssh-mfa-countdown {
+  font-size: 12px;
+  color: var(--ssh-text-muted);
+}
+
+.ssh-import-dialog {
+  width: min(760px, 92vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.ssh-import-file-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.ssh-import-file-meta {
+  font-size: 12px;
+  color: var(--ssh-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ssh-import-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.ssh-import-mode-row {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+
+.ssh-radio-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--ssh-text-strong);
+  cursor: pointer;
+}
+
+.ssh-import-preview-wrap {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--ssh-border-soft);
+  border-radius: 8px;
+  overflow: hidden;
+  margin-bottom: 12px;
+  min-height: 120px;
+  max-height: 240px;
+}
+
+.ssh-import-preview-head,
+.ssh-import-preview-row {
+  display: grid;
+  grid-template-columns: 110px minmax(200px, 1.4fr) 125px minmax(110px, 1fr);
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  align-items: center;
+}
+
+.ssh-import-preview-head {
+  background: var(--ssh-item-bg);
+  border-bottom: 1px solid var(--ssh-border-soft);
+  font-weight: 700;
+  color: var(--ssh-text-strong);
+}
+
+.ssh-import-preview-list {
+  overflow-y: auto;
+  background: var(--ssh-input-bg);
+}
+
+.ssh-import-preview-row {
+  border-bottom: 1px solid var(--ssh-border-soft);
+}
+
+.ssh-import-preview-row:last-child {
+  border-bottom: none;
+}
+
+.ssh-import-cell {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ssh-text-main);
+}
+
+.ssh-import-cell.strong {
+  font-weight: 600;
+  color: var(--ssh-text-strong);
+}
+
+.ssh-import-cell.mono {
+  font-family: Consolas, "Courier New", monospace;
+}
+
+.ssh-import-cell.muted {
+  color: var(--ssh-text-muted);
 }
 </style>
